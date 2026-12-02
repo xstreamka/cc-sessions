@@ -60,7 +60,9 @@ class SessionsService(private val project: Project) : Disposable {
 
     fun projectDirs(): List<Path> {
         val base = project.basePath ?: return emptyList()
-        return if (CcSettings.get().showAllProjects) CcData.paths.allProjectDirs() else CcData.paths.findProjectDirs(base)
+        if (CcSettings.get().showAllProjects) return CcData.allPaths().flatMap { it.allProjectDirs() }
+        val p = CcData.pathsFor(project)
+        return p.findProjectDirs(p.toClaude(base))
     }
 
     fun find(id: String): SessionSummary? = sessions.firstOrNull { it.id == id }

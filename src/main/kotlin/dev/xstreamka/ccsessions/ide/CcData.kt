@@ -2,6 +2,7 @@ package dev.xstreamka.ccsessions.ide
 
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
+import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import com.intellij.util.messages.Topic
 import dev.xstreamka.ccsessions.core.ClaudePaths
@@ -9,6 +10,11 @@ import dev.xstreamka.ccsessions.core.LiveState
 import dev.xstreamka.ccsessions.core.LiveTransition
 import dev.xstreamka.ccsessions.core.MetaStore
 import dev.xstreamka.ccsessions.core.SessionSummary
+import dev.xstreamka.ccsessions.core.WslPaths
+import dev.xstreamka.ccsessions.core.uncRoot
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.util.concurrent.ConcurrentHashMap
 
 /** Общие объекты плагина. */
 object CcData {
@@ -18,6 +24,55 @@ object CcData {
 
     val paths: ClaudePaths by lazy { ClaudePaths.detect() }
     val meta: MetaStore by lazy { MetaStore(paths.metaFile) }
+
+    private val log = logger<CcData>()
+
+    /** Найденные корни WSL по дистрибутивам (ключ — имя в нижнем регистре). Не найденные не кешируем. */
+    private val wslRoots = ConcurrentHashMap<String, ClaudePaths>()
+
+    /** Время (мс) последней неудачной попытки найти home по дистрибутиву — повторяем не чаще раза в минуту. */
+    private val wslMisses = ConcurrentHashMap<String, Long>()
+
+    private const val WSL_RETRY_MS = 60_000L
+
+    /** Пути Claude для проекта: внутри WSL-дистрибутива, если проект оттуда, иначе локальные [paths]. */
+    fun pathsFor(project: Project): ClaudePaths = pathsForHostPath(project.basePath)
+
+    /**
+     * Пути Claude для пути проекта в IDE. Первое обращение к дистрибутиву читает UNC (на EDT не вызывать
+     * впервые — прогрев делает CcStartup); дальше результат из кеша.
+     */
+    fun pathsForHostPath(path: String?): ClaudePaths {
+        val loc = WslPaths.parse(path ?: return paths) ?: return paths
+        val key = loc.distro.lowercase()
+        wslRoots[key]?.let { return it }
+        val now = System.currentTimeMillis()
+        val miss = wslMisses[key]
+        if (miss != null && now - miss < WSL_RETRY_MS) return paths
+        val found = try {
+            val root = Paths.get(loc.uncRoot())
+            WslPaths.findHome(root, loc.linuxPath)?.let { ClaudePaths.forWsl(loc.distro, root, it) }
+        } catch (e: Exception) {
+            log.debug("WSL home lookup failed for ${loc.distro}", e)
+            null
+        }
+        if (found == null) {
+            wslMisses[key] = now
+            log.warn("WSL: cannot find Claude home for project $path (distro ${loc.distro}); using local data")
+            return paths
+        }
+        wslMisses.remove(key)
+        val prev = wslRoots.putIfAbsent(key, found)
+        if (prev != null) return prev
+        log.info("WSL: distro ${loc.distro}, home ${found.wsl?.home}, Claude config ${found.configDir}")
+        return found
+    }
+
+    /** Локальные пути и все найденные корни WSL. */
+    fun allPaths(): List<ClaudePaths> = listOf(paths) + wslRoots.values
+
+    /** Корень, в каталоге данных ([ClaudePaths.configDir]) которого лежит [file]. */
+    fun pathsOfFile(file: Path): ClaudePaths? = allPaths().firstOrNull { file.startsWith(it.configDir) }
 
     const val NOTIFICATION_GROUP = "CC Sessions"
 

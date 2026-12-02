@@ -100,10 +100,10 @@ class TranscriptEditorProvider : FileEditorProvider, DumbAware {
             if (sessionId.isBlank() || sessionId.any { it == '/' || it == '\\' } || sessionId.startsWith(".")) return null
             SessionsService.get(project).find(sessionId)?.file?.takeIf(Files::isRegularFile)?.let { return it }
             LiveStatusService.get().state(sessionId)?.transcriptPath
-                ?.let { p -> runCatching { Paths.get(p) }.getOrNull() }
+                ?.let { p -> runCatching { Paths.get(CcData.pathsFor(project).toHost(p)) }.getOrNull() }
                 ?.takeIf { it.fileName?.toString() == "$sessionId.jsonl" && Files.isRegularFile(it) }
                 ?.let { return it }
-            return CcData.paths.allProjectDirs().asSequence().map { it.resolve("$sessionId.jsonl") }.firstOrNull(Files::isRegularFile)
+            return CcData.allPaths().asSequence().flatMap { it.allProjectDirs() }.map { it.resolve("$sessionId.jsonl") }.firstOrNull(Files::isRegularFile)
         }
 
         /** Закрыть вкладку транскрипта сессии, если она открыта (вызывать на EDT). */
@@ -272,13 +272,25 @@ class TranscriptEditor(
             val o = JsonParser.parseString(payload).asJsonObject
             val raw = o.get("file")?.asString ?: return
             val line = o.get("line")?.asString?.toIntOrNull()
-            val cwd = lastTranscript?.summary?.cwd ?: project.basePath
-            val path = when {
-                raw.startsWith("~/") -> Paths.get(System.getProperty("user.home"), raw.removePrefix("~/"))
-                Paths.get(raw).isAbsolute -> Paths.get(raw)
-                cwd != null -> Paths.get(cwd).resolve(raw)
-                else -> return
-            }.normalize()
+            val paths = CcData.pathsFor(project)
+            val path = if (paths.isWsl) {
+                // Пути в транскрипте — Linux-пути дистрибутива; cwd из сессии в форме Claude, basePath уже путь IDE
+                val cwdHost = lastTranscript?.summary?.cwd?.let(paths::toHost) ?: project.basePath
+                when {
+                    raw.startsWith("~/") -> Paths.get(paths.toHost(paths.wsl!!.home.trimEnd('/') + "/" + raw.removePrefix("~/")))
+                    raw.startsWith("/") -> Paths.get(paths.toHost(raw))
+                    cwdHost != null -> Paths.get(cwdHost).resolve(raw)
+                    else -> return
+                }.normalize()
+            } else {
+                val cwd = lastTranscript?.summary?.cwd ?: project.basePath
+                when {
+                    raw.startsWith("~/") -> Paths.get(System.getProperty("user.home"), raw.removePrefix("~/"))
+                    Paths.get(raw).isAbsolute -> Paths.get(raw)
+                    cwd != null -> Paths.get(cwd).resolve(raw)
+                    else -> return
+                }.normalize()
+            }
             ApplicationManager.getApplication().invokeLater {
                 val vf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
                 if (vf == null) {
