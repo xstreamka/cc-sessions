@@ -4,11 +4,40 @@
 # Выход: строка "default" в stdout — пользователь нажал на уведомление; код 1 — показать не удалось.
 # Строка "dismiss" в stdin — убрать уведомление (окно проекта получило фокус).
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $wait = 30
 if ($env:CC_WAIT_MINUTES) { $wait = [int]$env:CC_WAIT_MINUTES }
 try {
     $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
     $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+
+    # Windows PowerShell 5.1 не подписывается на события WinRT (Register-ObjectEvent, AddEventHandler — ошибка).
+    # Обработчик на C#: делегат точного типа события через Expressions, подключение через WindowsRuntimeMarshal;
+    # события складываются в очередь, её разбирает цикл ниже.
+    Add-Type -ReferencedAssemblies System.Core -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.Linq;
+using System.Linq.Expressions;
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading;
+public class CcToastEvents {
+    public readonly ConcurrentQueue<object[]> Queue = new ConcurrentQueue<object[]>();
+    public readonly AutoResetEvent Signal = new AutoResetEvent(false);
+    public void Add(object name, object args) { Queue.Enqueue(new object[] { name, args }); Signal.Set(); }
+    public void Subscribe(object target, Type type, string eventName) {
+        var ev = type.GetEvent(eventName);
+        var ps = ev.EventHandlerType.GetMethod("Invoke").GetParameters().Select(p => Expression.Parameter(p.ParameterType, p.Name)).ToArray();
+        var call = Expression.Call(Expression.Constant(this), GetType().GetMethod("Add"),
+            Expression.Constant(eventName, typeof(object)), Expression.Convert(ps[1], typeof(object)));
+        var handler = Expression.Lambda(ev.EventHandlerType, call, ps).Compile();
+        var add = Delegate.CreateDelegate(typeof(Func<,>).MakeGenericType(ev.EventHandlerType, typeof(EventRegistrationToken)), target, ev.GetAddMethod());
+        var remove = Delegate.CreateDelegate(typeof(Action<EventRegistrationToken>), target, ev.GetRemoveMethod());
+        typeof(WindowsRuntimeMarshal).GetMethod("AddEventHandler").MakeGenericMethod(ev.EventHandlerType)
+            .Invoke(null, new object[] { add, remove, handler });
+    }
+}
+'@
 
     # Свой AppUserModelID для неупакованного приложения: в заголовке уведомления «CC Sessions» и значок плагина
     $appId = 'dev.xstreamka.ccsessions'
@@ -35,9 +64,10 @@ try {
     $toast.Group = 'cc-sessions'
     # Когда скрипт перестанет ждать клика, уведомлению в центре уведомлений делать нечего
     $toast.ExpirationTime = [DateTimeOffset]::Now.AddMinutes($wait)
-    $null = Register-ObjectEvent -InputObject $toast -EventName Activated -SourceIdentifier cc.activated
-    $null = Register-ObjectEvent -InputObject $toast -EventName Dismissed -SourceIdentifier cc.dismissed
-    $null = Register-ObjectEvent -InputObject $toast -EventName Failed -SourceIdentifier cc.failed
+    $events = New-Object CcToastEvents
+    foreach ($name in 'Activated', 'Dismissed', 'Failed') {
+        $events.Subscribe($toast, [Windows.UI.Notifications.ToastNotification], $name)
+    }
 
     $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)
     $notifier.Show($toast)
@@ -51,14 +81,14 @@ $line = $stdin.ReadLineAsync()
 $deadline = [DateTime]::Now.AddMinutes($wait)
 $result = $null
 while (-not $result -and [DateTime]::Now -lt $deadline) {
-    $ev = Wait-Event -Timeout 1
-    if ($ev) {
-        Remove-Event -EventIdentifier $ev.EventIdentifier
-        switch ($ev.SourceIdentifier) {
-            'cc.activated' { $result = 'default' }
+    $null = $events.Signal.WaitOne(1000)
+    $item = $null
+    while (-not $result -and $events.Queue.TryDequeue([ref]$item)) {
+        switch ($item[0]) {
+            'Activated' { $result = 'default' }
             # Закрыл сам пользователь; ушло по таймауту в центр уведомлений — ждём дальше, там тоже можно нажать
-            'cc.dismissed' { if ([int]$ev.SourceEventArgs.Reason -eq 0) { $result = 'closed' } }
-            'cc.failed' { $result = 'failed' }
+            'Dismissed' { if ([int]$item[1].Reason -eq 0) { $result = 'closed' } }
+            'Failed' { $result = 'failed' }
         }
     }
     if (-not $result -and $line -and $line.IsCompleted) {
