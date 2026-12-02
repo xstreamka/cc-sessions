@@ -2,6 +2,8 @@ package dev.xstreamka.ccsessions.ide
 
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import com.intellij.util.messages.Topic
@@ -46,19 +48,24 @@ object CcData {
         val loc = WslPaths.parse(path ?: return paths) ?: return paths
         val key = loc.distro.lowercase()
         wslRoots[key]?.let { return it }
+        // На EDT UNC не трогаем (остановленный дистрибутив запустится, медленный UNC подвесит UI) — ищут фоновые вызовы
+        if (ApplicationManager.getApplication()?.isDispatchThread == true) return paths
         val now = System.currentTimeMillis()
         val miss = wslMisses[key]
         if (miss != null && now - miss < WSL_RETRY_MS) return paths
+        var failure: String? = null
         val found = try {
             val root = Paths.get(loc.uncRoot())
             WslPaths.findHome(root, loc.linuxPath)?.let { ClaudePaths.forWsl(loc.distro, root, it) }
         } catch (e: Exception) {
+            if (e is ControlFlowException) throw e
             log.debug("WSL home lookup failed for ${loc.distro}", e)
+            failure = e.message ?: e.javaClass.simpleName
             null
         }
         if (found == null) {
             wslMisses[key] = now
-            log.warn("WSL: cannot find Claude home for project $path (distro ${loc.distro}); using local data")
+            log.warn("WSL: cannot find Claude home for project $path (distro ${loc.distro}); using local data" + (failure?.let { ": $it" } ?: ""))
             return paths
         }
         wslMisses.remove(key)

@@ -279,6 +279,7 @@ class TranscriptEditor(
                 when {
                     raw.startsWith("~/") -> Paths.get(paths.toHost(paths.wsl!!.home.trimEnd('/') + "/" + raw.removePrefix("~/")))
                     raw.startsWith("/") -> Paths.get(paths.toHost(raw))
+                    Paths.get(raw).isAbsolute -> Paths.get(raw) // путь Windows — как есть
                     cwdHost != null -> Paths.get(cwdHost).resolve(raw)
                     else -> return
                 }.normalize()
