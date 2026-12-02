@@ -35,6 +35,15 @@
     ]]></description>
 
     <change-notes><![CDATA[
+    <p><b>1.3.1</b></p>
+    <ul>
+      <li>WSL2 projects: when the IDE on Windows opens a project from WSL2 (<code>\\wsl.localhost\…</code> or <code>\\wsl$\…</code>), the plugin works with Claude Code inside the distribution — session list, resume, live status and notifications, delete and move. <b>Enable live status</b> installs the Linux hook inside the distribution. <code>CLAUDE_CONFIG_DIR</code> inside WSL is not supported.</li>
+      <li>Desktop notifications on Windows: system toast notifications via PowerShell (no extra tools). Clicking a notification opens the session; <b>Keep desktop notifications</b> makes them reminders.</li>
+      <li>New setting <b>Dismiss notifications when the project window gets focus</b> (off by default): notifications of the project's sessions close by themselves when you switch to its window — in the IDE and on the Linux and Windows desktop.</li>
+      <li><b>Move to Another Project…</b> in the session context menu: the transcript and its files move to another project's Claude directory, so the session shows up and resumes there. Running or open sessions cannot be moved.</li>
+      <li>Fixed: after <code>/clear</code> or <code>/resume</code> inside claude in a session tab, the panel kept highlighting the previous session; the tab now follows the new one.</li>
+      <li>Fixed: the "Start a new session" link in the empty session list did nothing.</li>
+    </ul>
     <p><b>1.3.0</b></p>
     <ul>
       <li>Desktop notifications: choose where to show them — in the IDE, on the desktop, or both (Settings → Tools → CC Sessions, <b>Show</b>). Linux uses <code>notify-send</code> (clicking a notification opens the session), macOS uses <code>osascript</code>; on other systems, or if a notification cannot be shown, it appears in the IDE. Optionally keep desktop notifications until you close them.</li>
