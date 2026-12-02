@@ -3,6 +3,7 @@ package dev.xstreamka.ccsessions.core
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
 import java.nio.file.Path
@@ -106,5 +107,15 @@ class WslPathsTest {
             Files.createDirectories(root.resolve("home/b/.claude"))
             assertNull(WslPaths.findHome(root, "/srv/p"))
         }
+    }
+
+    @Test
+    fun isWithinComparesByPathSegments() {
+        assertTrue(ClaudePaths.isWithin("/home/user/proj", "/home/user/proj/src"))
+        assertTrue(ClaudePaths.isWithin("/home/user/proj", "/home/user/proj"))
+        assertTrue(ClaudePaths.isWithin("/home/user/proj/", "/home/user/proj"))
+        assertFalse(ClaudePaths.isWithin("/home/user/proj", "/home/user/proj2"))
+        assertFalse(ClaudePaths.isWithin("/home/user/proj", "/home/user/Proj/src"))
+        assertTrue(ClaudePaths.isWithin("C:\\p", "C:/p/x"))
     }
 }

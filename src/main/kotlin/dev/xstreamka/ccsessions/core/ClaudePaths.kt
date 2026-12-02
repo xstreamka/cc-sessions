@@ -73,6 +73,13 @@ class ClaudePaths(val configDir: Path, val wsl: WslRoot? = null) {
     }
 
     companion object {
+        /** [path] совпадает с [root] или лежит внутри. Строки в одной форме, `\\` и `/` равноправны, регистр учитывается. */
+        fun isWithin(root: String, path: String): Boolean {
+            val r = root.replace('\\', '/').trimEnd('/')
+            val p = path.replace('\\', '/').trimEnd('/')
+            return p == r || p.startsWith("$r/")
+        }
+
         fun encodeProjectDir(workDir: String): String =
             workDir.trimEnd('/', '\\').ifEmpty { workDir }.replace(Regex("[^A-Za-z0-9]"), "-")
 

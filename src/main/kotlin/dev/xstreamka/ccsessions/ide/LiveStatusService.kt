@@ -4,10 +4,14 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.util.concurrency.AppExecutorUtil
 import dev.xstreamka.ccsessions.core.LiveState
 import dev.xstreamka.ccsessions.core.LiveTracker
+import dev.xstreamka.ccsessions.core.LiveTransition
+import java.nio.file.Path
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
@@ -17,7 +21,9 @@ import java.util.concurrent.TimeUnit
  */
 @Service(Service.Level.APP)
 class LiveStatusService : Disposable {
-    private val tracker = LiveTracker(CcData.paths.eventsDir)
+    // трекер на каждый корень Claude (локальный и WSL-дистрибутивы), ключ — каталог событий
+    private val trackers = LinkedHashMap<Path, LiveTracker>()
+    private val polledOnce = HashSet<Path>()
     private val lock = Any()
     @Volatile private var states: Map<String, LiveState> = emptyMap()
     private var future: ScheduledFuture<*>? = null
@@ -42,9 +48,28 @@ class LiveStatusService : Disposable {
     private fun safePoll(initial: Boolean) {
         try {
             val transitions = synchronized(lock) {
-                if (ticks++ % 600 == 0L) tracker.housekeeping()
-                val t = tracker.poll()
-                states = tracker.snapshot()
+                for (cp in CcData.allPaths()) {
+                    val dir = cp.eventsDir
+                    if (!trackers.containsKey(dir)) trackers[dir] = LiveTracker(dir)
+                }
+                val housekeeping = ticks++ % 600 == 0L
+                val t = ArrayList<LiveTransition>()
+                val merged = LinkedHashMap<String, LiveState>()
+                for ((dir, tracker) in trackers) {
+                    try {
+                        if (housekeeping) tracker.housekeeping()
+                        val tr = tracker.poll()
+                        // первый опрос трекера — без «переходов» из прошлого, берём только снимок
+                        if (!polledOnce.add(dir)) t.addAll(tr)
+                        merged.putAll(tracker.snapshot())
+                    } catch (e: Exception) {
+                        if (e is ControlFlowException || e is CancellationException) throw e
+                        thisLogger().debug("live poll failed: $dir", e)
+                        // сбойный корень не должен обнулять уже известные статусы
+                        merged.putAll(runCatching { tracker.snapshot() }.getOrDefault(emptyMap()))
+                    }
+                }
+                states = merged
                 t
             }
             if (transitions.isNotEmpty() || initial) {

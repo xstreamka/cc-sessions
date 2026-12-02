@@ -13,6 +13,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.openapi.wm.WindowManager
+import dev.xstreamka.ccsessions.core.ClaudePaths
 import dev.xstreamka.ccsessions.core.LiveStatus
 import dev.xstreamka.ccsessions.core.LiveTransition
 import java.awt.Frame
@@ -181,9 +182,14 @@ object LiveNotifier {
     private fun projectFor(cwd: String?): Project? {
         val open = ProjectManager.getInstance().openProjects.filter { !it.isDisposed && it.basePath != null }
         if (cwd == null) return open.singleOrNull()
-        val c = runCatching { Paths.get(cwd).normalize() }.getOrNull() ?: return null
         return open
-            .filter { c.startsWith(Paths.get(it.basePath!!).normalize()) }
+            .filter { p ->
+                runCatching {
+                    val paths = CcData.pathsFor(p)
+                    if (paths.isWsl) ClaudePaths.isWithin(paths.toClaude(p.basePath!!), cwd)
+                    else Paths.get(cwd).normalize().startsWith(Paths.get(p.basePath!!).normalize())
+                }.getOrDefault(false)
+            }
             .maxByOrNull { it.basePath!!.length }
     }
 }
