@@ -32,8 +32,11 @@ object CcData {
     /** Найденные корни WSL по дистрибутивам (ключ — имя в нижнем регистре). Не найденные не кешируем. */
     private val wslRoots = ConcurrentHashMap<String, ClaudePaths>()
 
-    /** Время (мс) последней неудачной попытки найти home по дистрибутиву — повторяем не чаще раза в минуту. */
+    /** Время (мс) последней неудачной попытки найти home — ключ «дистрибутив + путь проекта»; повторяем не чаще раза в минуту. */
     private val wslMisses = ConcurrentHashMap<String, Long>()
+
+    /** Дистрибутивы, по которым уже было предупреждение WARN — дальше промахи пишем в debug (одна строка на дистрибутив за запуск IDE). */
+    private val wslWarned = ConcurrentHashMap.newKeySet<String>()
 
     private const val WSL_RETRY_MS = 60_000L
 
@@ -51,7 +54,8 @@ object CcData {
         // На EDT UNC не трогаем (остановленный дистрибутив запустится, медленный UNC подвесит UI) — ищут фоновые вызовы
         if (ApplicationManager.getApplication()?.isDispatchThread == true) return paths
         val now = System.currentTimeMillis()
-        val miss = wslMisses[key]
+        val missKey = key + "|" + loc.linuxPath
+        val miss = wslMisses[missKey]
         if (miss != null && now - miss < WSL_RETRY_MS) return paths
         var failure: String? = null
         val found = try {
@@ -64,11 +68,12 @@ object CcData {
             null
         }
         if (found == null) {
-            wslMisses[key] = now
-            log.warn("WSL: cannot find Claude home for project $path (distro ${loc.distro}); using local data" + (failure?.let { ": $it" } ?: ""))
+            wslMisses[missKey] = now
+            val msg = "WSL: cannot find Claude home for project $path (distro ${loc.distro}); using local data" + (failure?.let { ": $it" } ?: "")
+            if (wslWarned.add(key)) log.warn(msg) else log.debug(msg)
             return paths
         }
-        wslMisses.remove(key)
+        wslMisses.remove(missKey)
         val prev = wslRoots.putIfAbsent(key, found)
         if (prev != null) return prev
         log.info("WSL: distro ${loc.distro}, home ${found.wsl?.home}, Claude config ${found.configDir}")

@@ -348,6 +348,8 @@ object SessionActions {
             ProjectManager.getInstance().openProjects.filter { !it.isDisposed }
                 .mapNotNull { it.basePath }
                 .filter { CcData.pathsForHostPath(it).configDir == paths.configDir }
+                // деградация: home WSL не найден, UNC-проект откатился на локальный корень — его сюда не берём
+                .filter { paths.isWsl || WslPaths.parse(it) == null }
                 .forEach { add(paths.toClaude(if (paths.isWsl) it else FileUtil.toSystemDependentName(it)), true) }
             val sourceDir = transcript.parent
             paths.allProjectDirs()

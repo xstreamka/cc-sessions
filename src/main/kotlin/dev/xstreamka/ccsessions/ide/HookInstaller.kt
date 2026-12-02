@@ -9,6 +9,7 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.SystemInfo
 import dev.xstreamka.ccsessions.core.ClaudePaths
 import dev.xstreamka.ccsessions.core.HooksConfig
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -104,6 +105,7 @@ object HookInstaller {
         val reason = try {
             val proc = ProcessBuilder("wsl.exe", "-d", distro, "-u", "root", "-e", "chmod", "755", paths.claudePathOf(binary))
                 .redirectErrorStream(true)
+                .redirectInput(ProcessBuilder.Redirect.from(File("NUL"))) // stdin закрыт: wsl.exe не должен ждать ввода
                 .apply { environment()["WSL_UTF8"] = "1" }
                 .start()
             val out = StringBuilder()
@@ -112,7 +114,7 @@ object HookInstaller {
                 .apply { isDaemon = true; start() }
             if (!proc.waitFor(15, TimeUnit.SECONDS)) {
                 proc.destroyForcibly()
-                "timeout"
+                "timeout (15 s)"
             } else {
                 reader.join(1000)
                 if (proc.exitValue() == 0) null

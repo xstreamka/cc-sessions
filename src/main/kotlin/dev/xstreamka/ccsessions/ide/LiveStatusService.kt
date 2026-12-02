@@ -47,6 +47,7 @@ class LiveStatusService : Disposable {
 
     private fun safePoll(initial: Boolean) {
         try {
+            var newTracker = false
             val transitions = synchronized(lock) {
                 for (cp in CcData.allPaths()) {
                     val dir = cp.eventsDir
@@ -60,7 +61,7 @@ class LiveStatusService : Disposable {
                         if (housekeeping) tracker.housekeeping()
                         val tr = tracker.poll()
                         // первый опрос трекера — без «переходов» из прошлого, берём только снимок
-                        if (!polledOnce.add(dir)) t.addAll(tr)
+                        if (!polledOnce.add(dir)) t.addAll(tr) else newTracker = true
                         merged.putAll(tracker.snapshot())
                     } catch (e: Exception) {
                         if (e is ControlFlowException || e is CancellationException) throw e
@@ -72,9 +73,10 @@ class LiveStatusService : Disposable {
                 states = merged
                 t
             }
-            if (transitions.isNotEmpty() || initial) {
+            // newTracker: у только что добавленного (WSL) трекера первый опрос тихий — публикуем снимок без переходов
+            if (transitions.isNotEmpty() || initial || newTracker) {
                 val snapshot = states
-                val publish = if (initial) emptyList() else transitions
+                val publish = if (initial) emptyList() else transitions // при newTracker переходов нет — список пуст
                 ApplicationManager.getApplication().invokeLater {
                     ApplicationManager.getApplication().messageBus.syncPublisher(LiveStatusListener.TOPIC).liveChanged(snapshot, publish)
                 }

@@ -4,6 +4,7 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.project.Project
 import com.intellij.util.concurrency.AppExecutorUtil
@@ -60,7 +61,16 @@ class SessionsService(private val project: Project) : Disposable {
 
     fun projectDirs(): List<Path> {
         val base = project.basePath ?: return emptyList()
-        if (CcSettings.get().showAllProjects) return CcData.allPaths().flatMap { it.allProjectDirs() }
+        if (CcSettings.get().showAllProjects) return CcData.allPaths().flatMap { r ->
+            // Недоступный корень WSL не должен ломать список остальных
+            try {
+                r.allProjectDirs()
+            } catch (e: Exception) {
+                if (e is ControlFlowException) throw e
+                thisLogger().debug("cannot list project dirs of ${r.configDir}", e)
+                emptyList()
+            }
+        }
         val p = CcData.pathsFor(project)
         return p.findProjectDirs(p.toClaude(base))
     }

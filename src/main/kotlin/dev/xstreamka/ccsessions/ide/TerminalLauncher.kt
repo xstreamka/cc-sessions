@@ -330,7 +330,11 @@ class TerminalLauncher(private val project: Project) : Disposable {
         false
     }
 
-    private fun workDirFor(s: SessionSummary): String? = s.cwd?.let { CcData.pathsFor(project).toHost(it) } ?: project.basePath
+    private fun workDirFor(s: SessionSummary): String? {
+        // Корень — по файлу сессии: в режиме «все проекты» она может лежать в другом окружении (WSL)
+        val root = s.file?.let(CcData::pathsOfFile) ?: CcData.pathsFor(project)
+        return s.cwd?.let { root.toHost(it) } ?: project.basePath
+    }
 
     private fun tabTitle(t: String) = "Claude · " + SessionSummary.oneLine(t, 32)
 

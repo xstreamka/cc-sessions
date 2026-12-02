@@ -9,6 +9,8 @@ import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.Separator
 import com.intellij.openapi.actionSystem.UiDataProvider
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.ControlFlowException
+import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.fileEditor.FileEditor
@@ -103,7 +105,16 @@ class TranscriptEditorProvider : FileEditorProvider, DumbAware {
                 ?.let { p -> runCatching { Paths.get(CcData.pathsFor(project).toHost(p)) }.getOrNull() }
                 ?.takeIf { it.fileName?.toString() == "$sessionId.jsonl" && Files.isRegularFile(it) }
                 ?.let { return it }
-            return CcData.allPaths().asSequence().flatMap { it.allProjectDirs() }.map { it.resolve("$sessionId.jsonl") }.firstOrNull(Files::isRegularFile)
+            return CcData.allPaths().asSequence().flatMap { r ->
+                // Недоступный корень WSL пропускаем, а не роняем поиск
+                try {
+                    r.allProjectDirs()
+                } catch (e: Exception) {
+                    if (e is ControlFlowException) throw e
+                    logger<TranscriptEditor>().debug("cannot list project dirs of ${r.configDir}", e)
+                    emptyList()
+                }
+            }.map { it.resolve("$sessionId.jsonl") }.firstOrNull(Files::isRegularFile)
         }
 
         /** Закрыть вкладку транскрипта сессии, если она открыта (вызывать на EDT). */
@@ -272,7 +283,8 @@ class TranscriptEditor(
             val o = JsonParser.parseString(payload).asJsonObject
             val raw = o.get("file")?.asString ?: return
             val line = o.get("line")?.asString?.toIntOrNull()
-            val paths = CcData.pathsFor(project)
+            // Корень — по файлу сессии (в режиме «все проекты» она может быть из другого окружения)
+            val paths = lastTranscript?.summary?.file?.let(CcData::pathsOfFile) ?: CcData.pathsFor(project)
             val path = if (paths.isWsl) {
                 // Пути в транскрипте — Linux-пути дистрибутива; cwd из сессии в форме Claude, basePath уже путь IDE
                 val cwdHost = lastTranscript?.summary?.cwd?.let(paths::toHost) ?: project.basePath
