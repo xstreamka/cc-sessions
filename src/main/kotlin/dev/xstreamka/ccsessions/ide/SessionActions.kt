@@ -39,6 +39,7 @@ import dev.xstreamka.ccsessions.core.ClaudePaths
 import dev.xstreamka.ccsessions.core.SessionSummary
 import dev.xstreamka.ccsessions.core.Shell
 import dev.xstreamka.ccsessions.core.TranscriptParser
+import dev.xstreamka.ccsessions.core.WslPaths
 import org.jetbrains.annotations.PropertyKey
 import java.awt.datatransfer.StringSelection
 import java.nio.file.Files
@@ -274,7 +275,7 @@ object SessionActions {
                 )
                 return
             }
-            val paths = CcData.paths
+            val paths = row.summary.file?.let { CcData.pathsOfFile(it) } ?: CcData.pathsFor(project)
             val files = SessionFiles.of(paths, row.id, row.summary.file)
             if (files.isEmpty()) {
                 Messages.showInfoMessage(project, CcBundle.message("dialog.delete.noFiles"), CcBundle.message("dialog.delete.title"))
@@ -321,11 +322,13 @@ object SessionActions {
                 Messages.showInfoMessage(project, I18n.msg("error.move.noTranscript"), CcBundle.message("dialog.move.title"))
                 return
             }
+            // корень (локальный или WSL), где лежит транскрипт, — от него зависят цели и сам перенос
+            val paths = CcData.pathsOfFile(transcript) ?: CcData.pathsFor(project)
             AppExecutorUtil.getAppExecutorService().execute {
                 val from = SessionMove.sourceRoot(transcript) ?: row.summary.cwd ?: project.basePath ?: return@execute
-                val targets = moveTargets(transcript, from)
+                val targets = moveTargets(paths, transcript, from)
                 ApplicationManager.getApplication().invokeLater {
-                    if (!project.isDisposed) chooseTarget(project, row, transcript, from, targets)
+                    if (!project.isDisposed) chooseTarget(project, paths, row, transcript, from, targets)
                 }
             }
         }
@@ -333,27 +336,30 @@ object SessionActions {
         private class Target(val path: String, val open: Boolean)
 
         /** Открытые проекты, затем проекты с сессиями Claude (свежие выше); без проекта самой сессии и пропавших папок. */
-        private fun moveTargets(transcript: Path, from: String): List<Target> {
+        private fun moveTargets(paths: ClaudePaths, transcript: Path, from: String): List<Target> {
             val skip = ClaudePaths.encodeProjectDir(from)
             val seen = HashSet<String>()
             val result = ArrayList<Target>()
             fun add(path: String, open: Boolean) {
                 val key = ClaudePaths.encodeProjectDir(path)
-                if (key != skip && seen.add(key) && Files.isDirectory(Paths.get(path))) result += Target(path, open)
+                if (key != skip && seen.add(key) && Files.isDirectory(Paths.get(paths.toHost(path)))) result += Target(path, open)
             }
+            // открытые проекты того же корня; путь — в форме Claude (для локального корня toClaude ничего не меняет)
             ProjectManager.getInstance().openProjects.filter { !it.isDisposed }
-                .mapNotNull { it.basePath }.forEach { add(FileUtil.toSystemDependentName(it), true) }
+                .mapNotNull { it.basePath }
+                .filter { CcData.pathsForHostPath(it).configDir == paths.configDir }
+                .forEach { add(paths.toClaude(if (paths.isWsl) it else FileUtil.toSystemDependentName(it)), true) }
             val sourceDir = transcript.parent
-            CcData.paths.allProjectDirs()
+            paths.allProjectDirs()
                 .filter { it != sourceDir }
                 .sortedByDescending { runCatching { Files.getLastModifiedTime(it).toMillis() }.getOrDefault(0L) }
                 .forEach { dir -> SessionMove.projectRootOf(dir)?.let { add(it, false) } }
             return result
         }
 
-        private fun chooseTarget(project: Project, row: SessionRow, transcript: Path, from: String, targets: List<Target>) {
+        private fun chooseTarget(project: Project, paths: ClaudePaths, row: SessionRow, transcript: Path, from: String, targets: List<Target>) {
             val other = Target("", false)
-            val home = System.getProperty("user.home")
+            val home = paths.wsl?.home ?: System.getProperty("user.home")
             val step = object : BaseListPopupStep<Target>(CcBundle.message("popup.move.title"), targets + other) {
                 override fun getTextFor(value: Target): String {
                     if (value === other) return CcBundle.message("popup.move.other")
@@ -373,10 +379,18 @@ object SessionActions {
                             val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
                                 .withTitle(CcBundle.message("chooser.move.title"))
                             FileChooser.chooseFile(descriptor, project, null) { vf ->
-                                confirmAndMove(project, row, transcript, from, FileUtil.toSystemDependentName(vf.path))
+                                val chosen = FileUtil.toSystemDependentName(vf.path)
+                                val to = paths.toClaude(chosen)
+                                // папка должна быть в той же среде: для WSL — в том же дистрибутиве, для локального корня — не в WSL
+                                val sameEnv = if (paths.isWsl) to.startsWith("/") else WslPaths.parse(chosen) == null
+                                if (!sameEnv) {
+                                    Messages.showWarningDialog(project, I18n.msg("error.move.otherEnvironment"), CcBundle.message("dialog.move.title"))
+                                } else {
+                                    confirmAndMove(project, paths, row, transcript, from, to)
+                                }
                             }
                         } else {
-                            confirmAndMove(project, row, transcript, from, selectedValue.path)
+                            confirmAndMove(project, paths, row, transcript, from, selectedValue.path)
                         }
                     }
                     return PopupStep.FINAL_CHOICE
@@ -385,8 +399,7 @@ object SessionActions {
             JBPopupFactory.getInstance().createListPopup(step).showCenteredInCurrentWindow(project)
         }
 
-        private fun confirmAndMove(project: Project, row: SessionRow, transcript: Path, from: String, to: String) {
-            val paths = CcData.paths
+        private fun confirmAndMove(project: Project, paths: ClaudePaths, row: SessionRow, transcript: Path, from: String, to: String) {
             val dir = SessionMove.targetDir(paths, to)
             if (dir == null || ClaudePaths.encodeProjectDir(to) == ClaudePaths.encodeProjectDir(from)) {
                 val reason = if (dir == null) I18n.msg("error.move.pathTooLong", to) else I18n.msg("error.move.sameProject")
