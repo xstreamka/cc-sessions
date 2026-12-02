@@ -336,6 +336,12 @@ class CoreTest {
     }
 
     @Test
+    fun commandForString() {
+        assertEquals("/home/user/.claude/cc-sessions/bin/cc-sessions-hook", HooksConfig.commandFor("/home/user/.claude/cc-sessions/bin/cc-sessions-hook"))
+        assertEquals("\"/home/my user/h\"", HooksConfig.commandFor("/home/my user/h"))
+    }
+
+    @Test
     fun settingsBackupGoesToBackupDir() {
         val root = Files.createTempDirectory("ccs-backup")
         val file = root.resolve("claude/settings.json")

@@ -87,7 +87,7 @@ class CcConfigurable : BoundConfigurable("CC Sessions") {
                         .comment(CcBundle.message("settings.backupDir.comment", CcData.paths.settingsFile.toString()))
                 }
                 row {
-                    val installed = HookInstaller.isInstalled()
+                    val installed = HookInstaller.isInstalled(currentProject()?.let { CcData.pathsFor(it) } ?: CcData.paths)
                     label(CcBundle.message(if (installed) "settings.hook.installed" else "settings.hook.notInstalled"))
                     button(CcBundle.message(if (installed) "settings.hook.reinstall" else "button.install")) { HookInstaller.install(currentProject()) }
                     button(CcBundle.message("settings.hook.remove")) { HookInstaller.uninstall(currentProject()) }

@@ -37,8 +37,9 @@ class CcStartup : ProjectActivity {
             if (e is ControlFlowException || e is CancellationException) throw e
             thisLogger().warn("cannot restore open tabs", e)
         }
-        if (HookInstaller.isInstalled()) {
-            runCatching { HookInstaller.syncBinary() } // обновляем бинарник после апдейта плагина
+        val hookPaths = CcData.pathsFor(project)
+        if (HookInstaller.isInstalled(hookPaths)) {
+            runCatching { HookInstaller.syncBinary(hookPaths) }.onFailure { thisLogger().warn("cannot sync hook binary", it) } // обновляем бинарник после апдейта плагина
         } else {
             HookInstaller.suggestIfNeeded(project)
         }

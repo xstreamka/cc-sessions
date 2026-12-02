@@ -536,7 +536,7 @@ object SessionActions {
     ) {
         override fun getActionUpdateThread() = ActionUpdateThread.BGT
         override fun update(e: AnActionEvent) {
-            val installed = HookInstaller.isInstalled()
+            val installed = e.project?.let { HookInstaller.isInstalled(CcData.pathsFor(it)) } ?: HookInstaller.isInstalled(CcData.paths)
             e.presentation.setTexts(
                 if (installed) "cc.action.liveStatus.on" else "cc.action.liveStatus.enable",
                 "action.CcSessions.InstallHooks.description",
@@ -546,7 +546,7 @@ object SessionActions {
 
         override fun actionPerformed(e: AnActionEvent) {
             val project = e.project
-            if (HookInstaller.isInstalled()) {
+            if (project?.let { HookInstaller.isInstalled(CcData.pathsFor(it)) } ?: HookInstaller.isInstalled(CcData.paths)) {
                 val ok = Messages.showYesNoDialog(project, CcBundle.message("dialog.hooks.remove"), CcBundle.message("dialog.hooks.title"), null)
                 if (ok == Messages.YES) HookInstaller.uninstall(project)
             } else {

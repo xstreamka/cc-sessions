@@ -28,8 +28,11 @@ object HooksConfig {
         "PreCompact", "PostCompact",
     )
 
-    fun commandFor(binary: Path): String {
-        val p = binary.toAbsolutePath().toString()
+    fun commandFor(binary: Path): String = commandFor(binary.toAbsolutePath().toString())
+
+    /** Команда хука по готовому пути (для WSL — Linux-путь внутри дистрибутива). */
+    fun commandFor(path: String): String {
+        val p = path
         return if (p.any { it.isWhitespace() || it == '\'' || it == '"' }) "\"" + p.replace("\"", "\\\"") + "\"" else p
     }
 
