@@ -5,9 +5,38 @@ import java.nio.file.Path
 import java.nio.file.Paths
 
 /**
- * Пути к данным Claude Code. Учитывает CLAUDE_CONFIG_DIR.
+ * Корень WSL-дистрибутива. [root] — корень дистрибутива как путь Windows (UNC),
+ * [home] — Linux-путь домашней папки внутри дистрибутива.
  */
-class ClaudePaths(val configDir: Path) {
+data class WslRoot(val distro: String, val root: Path, val home: String)
+
+/**
+ * Пути к данным Claude Code. Учитывает CLAUDE_CONFIG_DIR.
+ * Если задан [wsl], данные лежат внутри WSL-дистрибутива, а Claude видит Linux-пути.
+ */
+class ClaudePaths(val configDir: Path, val wsl: WslRoot? = null) {
+
+    val isWsl: Boolean get() = wsl != null
+
+    /** Путь проекта, как его видит Claude. Без WSL — без изменений. */
+    fun toClaude(hostPath: String): String {
+        val w = wsl ?: return hostPath
+        val loc = WslPaths.parse(hostPath) ?: return hostPath
+        return if (loc.distro.equals(w.distro, ignoreCase = true)) loc.linuxPath else hostPath
+    }
+
+    /** Путь для открытия из IDE по пути Claude. Без WSL — без изменений. */
+    fun toHost(claudePath: String): String {
+        val w = wsl ?: return claudePath
+        if (!claudePath.startsWith("/")) return claudePath
+        return w.root.resolve(claudePath.removePrefix("/")).toString()
+    }
+
+    /** Linux-путь файла внутри корня WSL. Без WSL — абсолютный путь файла. */
+    fun claudePathOf(hostPath: Path): String {
+        val w = wsl ?: return hostPath.toAbsolutePath().toString()
+        return "/" + w.root.relativize(hostPath).joinToString("/")
+    }
 
     val projectsDir: Path get() = configDir.resolve("projects")
     val settingsFile: Path get() = configDir.resolve("settings.json")
@@ -46,6 +75,10 @@ class ClaudePaths(val configDir: Path) {
     companion object {
         fun encodeProjectDir(workDir: String): String =
             workDir.trimEnd('/', '\\').ifEmpty { workDir }.replace(Regex("[^A-Za-z0-9]"), "-")
+
+        /** ClaudePaths для дистрибутива WSL: конфиг лежит в `<home>/.claude` внутри [root]. */
+        fun forWsl(distro: String, root: Path, home: String): ClaudePaths =
+            ClaudePaths(root.resolve(home.removePrefix("/")).resolve(".claude"), WslRoot(distro, root, home))
 
         fun detect(env: Map<String, String> = System.getenv()): ClaudePaths {
             val custom = env["CLAUDE_CONFIG_DIR"]?.takeIf { it.isNotBlank() }
