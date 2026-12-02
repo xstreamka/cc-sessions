@@ -32,8 +32,7 @@ object HooksConfig {
 
     /** Команда хука по готовому пути (для WSL — Linux-путь внутри дистрибутива). */
     fun commandFor(path: String): String {
-        val p = path
-        return if (p.any { it.isWhitespace() || it == '\'' || it == '"' }) "\"" + p.replace("\"", "\\\"") + "\"" else p
+        return if (path.any { it.isWhitespace() || it == '\'' || it == '"' }) "\"" + path.replace("\"", "\\\"") + "\"" else path
     }
 
     fun isInstalled(settings: JsonObject, command: String? = null): Boolean {

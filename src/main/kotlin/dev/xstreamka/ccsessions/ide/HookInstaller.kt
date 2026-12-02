@@ -44,6 +44,10 @@ object HookInstaller {
         return "/hook-bin/$os-$arch/${binaryNameFor(paths)}"
     }
 
+    private class WslChmodException(message: String) : Exception(message)
+
+    private fun rootFor(project: Project?): ClaudePaths = project?.let { CcData.pathsFor(it) } ?: CcData.paths
+
     private val cache = ConcurrentHashMap<Path, Pair<Long, Boolean>>()
 
     /** Установлены ли наши хуки. Результат кешируется по корню и mtime settings.json (дёргается из update() действий). */
@@ -81,8 +85,16 @@ object HookInstaller {
                 ),
             )
         }
+        if (paths.isWsl) {
+            // chmod до подмены: rename в 9P сохраняет mode; при сбое старый бинарник остаётся, и следующая попытка снова увидит разницу байтов
+            try {
+                chmodInWsl(paths, tmp)
+            } catch (e: Exception) {
+                runCatching { Files.deleteIfExists(tmp) }
+                throw e
+            }
+        }
         Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        if (paths.isWsl) chmodInWsl(paths, target)
         return true
     }
 
@@ -90,8 +102,9 @@ object HookInstaller {
     private fun chmodInWsl(paths: ClaudePaths, binary: Path) {
         val distro = paths.wsl!!.distro
         val reason = try {
-            val proc = ProcessBuilder("wsl.exe", "-d", distro, "-e", "chmod", "755", paths.claudePathOf(binary))
+            val proc = ProcessBuilder("wsl.exe", "-d", distro, "-u", "root", "-e", "chmod", "755", paths.claudePathOf(binary))
                 .redirectErrorStream(true)
+                .apply { environment()["WSL_UTF8"] = "1" }
                 .start()
             val out = StringBuilder()
             // Читаем вывод в отдельном потоке, чтобы таймаут сработал и при зависшем процессе
@@ -108,11 +121,11 @@ object HookInstaller {
         } catch (e: Exception) {
             e.message ?: e.javaClass.simpleName
         }
-        if (reason != null) throw IllegalStateException(CcBundle.message("hooks.wsl.chmodFailed", distro, reason))
+        if (reason != null) throw WslChmodException(CcBundle.message("hooks.wsl.chmodFailed", distro, reason))
     }
 
     fun install(project: Project?) {
-        val paths = project?.let { CcData.pathsFor(it) } ?: CcData.paths
+        val paths = rootFor(project)
         val settingsFile = paths.settingsFile
         val ok = Messages.showOkCancelDialog(
             project,
@@ -142,15 +155,14 @@ object HookInstaller {
         } catch (e: Exception) {
             thisLogger().warn(e)
             // chmod-ошибка WSL уже содержит готовый текст; остальные оборачиваем в hooks.error
-            val msg = if (e is IllegalStateException && paths.isWsl && e.message?.startsWith(CcBundle.message("hooks.wsl.chmodFailed", paths.wsl!!.distro, "")) == true)
-                e.message.toString() else CcBundle.message("hooks.error", e.message.toString())
+            val msg = if (e is WslChmodException) e.message.toString() else CcBundle.message("hooks.error", e.message.toString())
             Messages.showErrorDialog(project, msg, "CC Sessions")
         }
     }
 
     fun uninstall(project: Project?) {
         try {
-            val paths = project?.let { CcData.pathsFor(it) } ?: CcData.paths
+            val paths = rootFor(project)
             val settingsFile = paths.settingsFile
             val settings = HooksConfig.readSettings(settingsFile)
             if (HooksConfig.uninstall(settings)) {
