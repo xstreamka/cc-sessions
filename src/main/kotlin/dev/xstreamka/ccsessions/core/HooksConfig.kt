@@ -143,7 +143,8 @@ object HooksConfig {
             backup = if (backupDir != null) ensurePrivateDir(backupDir).resolve(name) else file.resolveSibling(name)
             // В settings.json бывают токены (env) — бэкап сразу создаём только для владельца, потом копируем содержимое
             createPrivateFile(backup)
-            Files.newOutputStream(backup).use { out -> Files.copy(file, out) }
+            // Не Files.copy(Path, OutputStream): на файлах WSL в IDE (IJent) его transferTo падает с «capacity < 0»
+            Files.write(backup, Files.readAllBytes(file))
         }
         val tmp = file.resolveSibling("settings.json.cc-sessions.tmp")
         Files.deleteIfExists(tmp)
