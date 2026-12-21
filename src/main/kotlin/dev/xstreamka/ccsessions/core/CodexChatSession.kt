@@ -35,6 +35,7 @@ internal class CodexChatSession(
     private var sessionInUse = false
     private var supportsImages = false
     private var imagePromptRejected = false
+    private var showCommands = false
     private var generation = 0L
     private var turn = 0L
     private var serial = 0L
@@ -44,8 +45,19 @@ internal class CodexChatSession(
     private val decisions = ArrayDeque<Decision>()
 
     @Synchronized fun state() = ChatState(
-        conversation.items(), phase, conversation.config, decisions.firstOrNull()?.view, error, usage?.state, sessionInUse, imagePromptRejected,
+        conversation.items(), phase, conversation.config, decisions.firstOrNull()?.view, error,
+        usage?.state, sessionInUse, imagePromptRejected, showCommands,
     )
+
+    // Только представление истории. Команды продолжают выполняться, запросов к ACP нет.
+    @Synchronized fun setCommandsVisible(visible: Boolean) {
+        val id = sessionId ?: return
+        if (disposed || visible == showCommands) return
+        showCommands = visible
+        choices?.update(id) { it.copy(showCommands = visible) }
+        changed()
+    }
+
     @Synchronized fun refreshUsage() { usage?.refresh() }
     @Synchronized fun title(): String? = conversation.title
     @Synchronized fun busy() = phase == ChatPhase.RUNNING || phase == ChatPhase.STOPPING || decisions.isNotEmpty()
@@ -118,6 +130,7 @@ internal class CodexChatSession(
         fun load(id: String) {
             val request = params(id)
             choices?.read(id)?.let { saved ->
+                showCommands = saved.showCommands
                 // ACP применяет параметры по порядку. Модель определяет доступные усилия и скорость.
                 val options = JsonArray()
                 fun option(key: String, value: String?) {
@@ -211,6 +224,8 @@ internal class CodexChatSession(
         acp.request("session/prompt", params, 0).whenComplete { result, ex ->
             current(attempt) {
                 val stopping = phase == ChatPhase.STOPPING
+                val cancelled = stopping || result?.str("stopReason") == "cancelled"
+                if (cancelled) conversation.cancelPendingTools()
                 // При обрыве связи запрос уже мог дойти до адаптера.
                 if (!stopping && !acp.closed && ex != null && previews.isNotEmpty()) {
                     imagePromptRejected = conversation.rejectImages(previews.first())
@@ -218,7 +233,7 @@ internal class CodexChatSession(
                 cancelDecisions()
                 phase = ChatPhase.READY
                 error = when {
-                    stopping || result?.str("stopReason") == "cancelled" -> null
+                    cancelled -> null
                     ex != null -> reason(ex)
                     result?.str("stopReason") in listOf("max_tokens", "max_turn_requests", "refusal") ->
                         I18n.msg("chat.stopped", result.str("stopReason"))
@@ -315,6 +330,7 @@ internal class CodexChatSession(
     }
 
     private fun fail(reason: String) {
+        if (phase == ChatPhase.STOPPING) conversation.cancelPendingTools()
         phase = ChatPhase.FAILED
         error = reason
         disconnect()

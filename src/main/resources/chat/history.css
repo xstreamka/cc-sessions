@@ -16,7 +16,9 @@
   --ui: system-ui, sans-serif;
   --mono: 'JetBrains Mono', monospace;
   overflow-anchor: none;
-  scrollbar-gutter: stable;
+  background: var(--bg);
+  scrollbar-color: var(--muted) var(--bg);
+  scrollbar-width: thin;
 }
 :root.dark {
   color-scheme: dark;
@@ -129,6 +131,54 @@ pre[data-lang]::before {
 }
 
 /* Команды, пути и изменения */
+section:has(.commands), section:has(.commands) + section,
+section:has(.commands) + section:has(.tool) { padding-top: .65rem; }
+section:first-child:has(.commands) { padding-top: 0; }
+.commands {
+  width: 100%; display: flex; align-items: center; gap: .65rem;
+  padding: .5rem .85rem; text-align: left;
+  border: 1px solid var(--line); border-radius: 8px;
+  font: .93rem/1.5 var(--ui); cursor: pointer;
+  background: color-mix(in srgb, var(--soft) 55%, var(--bg));
+  color: var(--muted);
+}
+.commands:hover { background: var(--soft); }
+.commands:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.commands::before {
+  content: ''; width: .56rem; height: .56rem; flex: none;
+  border-radius: 50%; background: currentColor;
+}
+.commands.running::before {
+  background: none; width: .7rem; height: .7rem;
+  border: 2px solid var(--accent); border-right-color: transparent;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .commands.running::before { animation: command-rotation 1s linear infinite; }
+}
+@keyframes command-rotation { to { transform: rotate(360deg); } }
+.commands.completed::before { background: var(--plus); }
+.commands.failed::before { background: var(--minus); }
+.commands .count { color: var(--fg); overflow-wrap: anywhere; }
+.commands .problems:empty { display: none; }
+.commands .problems:not(:empty) {
+  padding: .05rem .5rem; border-radius: 1rem; color: var(--minus);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-size: .95em; font-weight: 600;
+}
+.commands .toggle {
+  display: inline-flex; align-items: center; gap: .65rem; margin-left: auto;
+  color: var(--accent); font-weight: 500;
+}
+.commands .toggle::after {
+  content: ''; width: .42rem; height: .42rem; margin-right: .18rem;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-.1rem) rotate(45deg);
+}
+.commands[aria-expanded=true] .toggle::after { transform: translateY(.1rem) rotate(225deg); }
+@media (max-width: 440px) {
+  .commands { padding-inline: .55rem; gap: .45rem; flex-wrap: wrap; }
+  .commands .toggle { gap: .45rem; }
+}
 .tool { border-radius: 8px; color: var(--muted); border: 1px solid var(--line); }
 .tool[open] > summary { background: var(--soft); border-radius: 7px 7px 0 0; }
 summary {

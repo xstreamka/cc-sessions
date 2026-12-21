@@ -24,6 +24,7 @@ internal class CodexChatPreferences : ChatChoiceStore, PersistentStateComponent<
         var model: String? = null,
         var effort: String? = null,
         var speed: String? = null,
+        var showCommands: Boolean = false,
     )
 
     private val choices = mutableMapOf<String, ChatChoices>()
@@ -39,6 +40,7 @@ internal class CodexChatPreferences : ChatChoiceStore, PersistentStateComponent<
             model = selected.model?.takeIf { validOption(it, 256) },
             effort = selected.effort?.takeIf { validOption(it, 64) },
             speed = selected.speed?.takeIf { it == "fast" || it == "off" },
+            showCommands = selected.showCommands,
         )
         if (clean == ChatChoices()) choices.remove(id) else choices[id] = clean
     }
@@ -54,14 +56,14 @@ internal class CodexChatPreferences : ChatChoiceStore, PersistentStateComponent<
 
     @Synchronized
     override fun getState(): S = S().also { state ->
-        choices.mapTo(state.chats) { (id, choice) -> Entry(id, choice.model, choice.effort, choice.speed) }
+        choices.mapTo(state.chats) { (id, choice) -> Entry(id, choice.model, choice.effort, choice.speed, choice.showCommands) }
     }
 
     @Synchronized
     override fun loadState(state: S) {
         choices.clear()
         for (chat in state.chats) {
-            update(chat.id) { ChatChoices(chat.model, chat.effort, chat.speed) }
+            update(chat.id) { ChatChoices(chat.model, chat.effort, chat.speed, chat.showCommands) }
         }
     }
 }

@@ -15,11 +15,11 @@ internal object ChatHtml {
     private const val MAX_DIFFS = 16
 
     /** В документ попадают только ресурсы плагина. История передаётся отдельно, как данные. */
-    fun document(css: String, js: String): String {
+    fun document(css: String, js: String, dark: Boolean = false): String {
         val nonce = UUID.randomUUID().toString()
         return """
             <!doctype html>
-            <html lang="${I18n.formatLocale().language}"><head>
+            <html lang="${I18n.formatLocale().language}" class="${if (dark) "dark" else ""}"><head>
             <meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'nonce-$nonce'; style-src 'nonce-$nonce'; base-uri 'none'; form-action 'none'">
             <meta name="referrer" content="no-referrer">
@@ -39,7 +39,7 @@ internal object ChatHtml {
         }
     }
 
-    class Row(val item: ChatItem?, val body: String)
+    open class Row(val item: ChatItem?, val body: String)
 
     class Page(val rows: Map<Int, Row>, val language: String, val plain: Boolean) {
         fun text(): String = rows.values.joinToString("\n\n") { it.body }
@@ -69,29 +69,139 @@ internal object ChatHtml {
         }
     }
 
-    fun render(items: List<ChatItem>, previous: Page? = null, plain: Boolean = false): Page {
+    fun render(
+        items: List<ChatItem>, previous: Page? = null, plain: Boolean = false, showCommands: Boolean = false,
+    ): Page {
         val language = I18n.formatLocale().language
         val cache = previous?.takeIf { it.plain == plain && it.language == language }?.rows
-        val rows = sortedMapOf<Int, Row>()
+        val earlier = cache?.get(-1) ?: I18n.msg("chat.history.earlier").let { note ->
+            Row(null, if (plain) note else "<aside>${esc(note)}</aside>")
+        }
+        val rows = mutableListOf<Pair<Int, Row>>()
         var remaining = if (plain) 160_000 else MAX_HTML
-        val iterator = items.listIterator(items.size)
-        while (iterator.hasPrevious()) {
-            val index = iterator.previousIndex()
-            val item = iterator.previous()
-            val row = cache?.get(index)?.takeIf { it.item == item } ?: Row(item, when (item) {
+        var slots = MAX_ITEMS
+        fun reserve(row: Row, index: Int): Boolean {
+            // Учитываем разделители Page.text() и место под пометку об усечении.
+            val size = row.body.length + if (slots == MAX_ITEMS) 0 else 2
+            val margin = if (index > 0) earlier.body.length + 2 else 0
+            if (slots == 0 || (slots < MAX_ITEMS && size + margin > remaining)) return false
+            slots--
+            remaining -= size
+            return true
+        }
+
+        fun row(index: Int, item: ChatItem): Row =
+            cache?.get(index)?.takeIf { it.item == item } ?: Row(item, when (item) {
                 is ChatItem.Message -> message(item, plain)
                 is ChatItem.Notice -> notice(item, plain)
                 is ChatItem.Tool -> tool(item, plain)
             })
-            if (rows.isNotEmpty() && (rows.size >= MAX_ITEMS || row.body.length > remaining)) {
-                val note = I18n.msg("chat.history.earlier")
-                rows[-1] = Row(null, if (plain) note else "<aside>${esc(note)}</aside>")
-                break
+
+        val history = if (items is RandomAccess) items else items.toList()
+        var end = history.size
+        while (end > 0 && slots > 0) {
+            val last = history[end - 1]
+            if (last !is ChatItem.Tool) {
+                val entry = row(end - 1, last)
+                if (!reserve(entry, end - 1)) break
+                end--
+                rows.add(end to entry)
+                continue
             }
-            rows[index] = row
-            remaining -= row.body.length
+
+            // Считаем всю группу, даже если в историю войдут лишь последние команды.
+            val commands = Commands(expanded = showCommands && !plain)
+            var first = end
+            while (first > 0) {
+                val tool = history[first - 1] as? ChatItem.Tool ?: break
+                commands.add(tool.status)
+                first--
+            }
+            val key = -first - 2
+            val summary = (cache?.get(key) as? Summary)?.takeIf { it.commands == commands }
+                ?: Summary(commands, plain, language)
+            // При обходе с конца резервируем место под сводку до форматирования деталей.
+            // Одинаковый запас под пометку об усечении в обоих режимах, чтобы кнопка не исчезала.
+            if (!reserve(summary, end)) break
+            if (showCommands) {
+                while (end > first && slots > 0) {
+                    val detail = row(end - 1, history[end - 1])
+                    if (!reserve(detail, end - 1)) break
+                    end--
+                    rows.add(end to detail)
+                }
+            } else end = first
+            rows.add(key to summary)
+            if (end > first) break
         }
-        return Page(rows, language, plain)
+        if (end > 0) rows.add(-1 to earlier)
+        return Page(rows.asReversed().toMap(LinkedHashMap()), language, plain)
+    }
+
+    private class Summary(val commands: Commands, plain: Boolean, language: String) :
+        Row(null, commands.body(plain, language))
+
+    private data class Commands(
+        val expanded: Boolean,
+        var total: Int = 0,
+        var running: Int = 0,
+        var pending: Int = 0,
+        var completed: Int = 0,
+        var failed: Int = 0,
+        var cancelled: Int = 0,
+    ) {
+        fun add(status: String) {
+            total++
+            when (toolState(status)) {
+                "running" -> running++
+                "pending" -> pending++
+                "completed" -> completed++
+                "failed" -> failed++
+                "cancelled" -> cancelled++
+            }
+        }
+
+        fun body(plain: Boolean, language: String): String {
+            fun form(n: Int) = when {
+                language != "ru" -> if (n == 1) "one" else "many"
+                n % 100 in 11..14 -> "many"
+                n % 10 == 1 -> "one"
+                n % 10 in 2..4 -> "few"
+                else -> "many"
+            }
+            fun verb(n: Int) = if (form(n) == "one") "one" else "other"
+
+            val state = when {
+                running + pending > 0 -> "running"
+                failed > 0 -> "failed"
+                cancelled > 0 -> "cancelled"
+                completed == total -> "completed"
+                else -> "unknown"
+            }
+            val label = I18n.msg("chat.commands.count.${form(total)}", total)
+            val count = when (total) {
+                running -> I18n.msg("chat.commands.running.${verb(total)}", label)
+                pending -> I18n.msg("chat.commands.pending", label)
+                completed -> I18n.msg("chat.commands.completed.${form(total)}", label)
+                cancelled -> I18n.msg("chat.commands.cancelled.${form(total)}", label)
+                else -> buildList {
+                    add(label)
+                    if (running > 0) add(I18n.msg("chat.commands.runningCount.${verb(running)}", running))
+                    if (pending > 0) add(I18n.msg("chat.commands.pendingCount", pending))
+                }.joinToString(" · ")
+            }
+            val problems = buildList {
+                if (failed > 0) add(I18n.msg("chat.commands.errors.${form(failed)}", failed))
+                if (cancelled in 1 until total) add(I18n.msg("chat.commands.cancelledCount", cancelled))
+            }.joinToString(" · ")
+            if (plain) return if (problems.isEmpty()) count else "$count · $problems"
+
+            val action = if (expanded) "hide" else "show"
+            val toggle = I18n.msg("chat.commands.$action")
+            return """<button type="button" class="commands $state" data-commands="$action" aria-expanded="$expanded">""" +
+                """<span class="count">${esc(count)}</span><span class="problems">${esc(problems)}</span>""" +
+                """<span class="toggle">${esc(toggle)}</span></button>"""
+        }
     }
 
     private val marketplace = Regex("""^(?:Warning: )?Codex could not update marketplace `?([a-zA-Z0-9._-]{1,120})`?:""")
@@ -175,17 +285,19 @@ internal object ChatHtml {
     // В DOM передаём непрозрачный ключ, без исходного идентификатора вызова и пути в атрибутах.
     private fun key(value: String) = UUID.nameUUIDFromBytes(value.toByteArray()).toString()
 
+    private fun toolState(status: String) = when (status) {
+        "pending" -> "pending"
+        "in_progress", "running" -> "running"
+        "completed" -> "completed"
+        "failed" -> "failed"
+        "cancelled", "canceled" -> "cancelled"
+        else -> null
+    }
+
     private fun tool(item: ChatItem.Tool, plain: Boolean): String = buildString {
         val toolKey = if (plain) "" else key(item.id)
         val title = clip(item.title, 1_024).ifBlank { I18n.msg("chat.history.tool") }
-        val state = when (item.status) {
-            "pending" -> "pending"
-            "in_progress", "running" -> "running"
-            "completed" -> "completed"
-            "failed" -> "failed"
-            "cancelled", "canceled" -> "cancelled"
-            else -> null
-        }
+        val state = toolState(item.status)
         val status = state?.let { I18n.msg("chat.history.$it") } ?: clip(item.status, 80)
         if (plain) {
             append(title).append(" · ").append(status)

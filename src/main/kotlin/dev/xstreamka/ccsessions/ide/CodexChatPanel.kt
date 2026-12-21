@@ -60,8 +60,9 @@ internal class CodexChatPanel(
     private val onTerminal: () -> Unit,
     onRefreshUsage: () -> Unit = {},
     private val onTranscript: () -> Unit = {},
+    onCommands: (Boolean) -> Unit = {},
 ) : JPanel(BorderLayout()), Disposable {
-    private val history = CodexChatHistory()
+    private val history = CodexChatHistory(onCommands)
     private val accountBar = CodexUsageBar(onRefreshUsage).apply { isVisible = false }
     private val input = ChatInput().styled().apply {
         rows = 2
@@ -214,7 +215,7 @@ internal class CodexChatPanel(
             accountBar.isVisible = state.usage != null
             accountBar.render(state.usage ?: CodexUsage())
         }
-        history.render(state.items)
+        history.render(state.items, state.phase == ChatPhase.CONNECTING, state.showCommands)
         if (state.phase != ChatPhase.RUNNING && state.phase != ChatPhase.STOPPING) {
             if (!state.imagePromptRejected) restoreDraft = null
             else if (canRestore && !this.state.imagePromptRejected) restoreRejectedDraft()

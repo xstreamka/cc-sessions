@@ -272,6 +272,7 @@ private class CodexChatEditor(private val file: CodexChatFile) : UserDataHolderB
         onTerminal = file::useTerminal,
         onRefreshUsage = chat::refreshUsage,
         onTranscript = file::openTranscript,
+        onCommands = chat::setCommandsVisible,
     )
     private fun sync() = panel.render(chat.state())
     init {

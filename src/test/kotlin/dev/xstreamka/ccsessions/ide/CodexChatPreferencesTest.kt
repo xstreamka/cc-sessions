@@ -18,6 +18,21 @@ class CodexChatPreferencesTest {
         return CodexChatPreferences().apply { loadState(state) }
     }
 
+    @Test fun commandVisibilityIsOptInForOneChatAndSurvivesRestart() {
+        assertEquals(false, store.read(first).showCommands)
+        store.update(first) { it.copy(showCommands = true) }
+        store.update(first) { it.copy(effort = "high") }
+        val loaded = restored()
+        assertTrue(loaded.read(first).showCommands)
+        assertEquals(false, loaded.read(second).showCommands)
+        loaded.update(first) { it.copy(showCommands = false) }
+        assertEquals(ChatChoices(effort = "high"), loaded.read(first))
+        store.update(second) { it.copy(showCommands = true) }
+        assertTrue(restored().read(second).showCommands)
+        store.forget(second)
+        assertEquals(ChatChoices(), restored().read(second))
+    }
+
     @Test fun xmlRoundTripKeepsExplicitOffAndSeparatesChats() {
         assertEquals(ChatChoices(), store.read(first))
         store.update(first) { ChatChoices(model = "gpt-5", speed = "fast") }

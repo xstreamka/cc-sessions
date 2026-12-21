@@ -4,9 +4,29 @@
   const main = document.querySelector('main');
   const nodes = new Map();
 
+  let toggled = null;
   main.addEventListener('click', event => {
+    if (!event.isTrusted) return;
+    const commands = event.target.closest('button.commands[data-commands]');
+    if (commands) {
+      toggled = {
+        row: commands.closest('section'),
+        top: commands.getBoundingClientRect().top,
+        action: commands.dataset.commands
+      };
+      window.ccChatEvent('commands:' + toggled.action);
+      return;
+    }
     const button = event.target.closest('.thumbnails button[data-image]');
-    if (button && event.isTrusted) window.ccOpenImage(button.dataset.image);
+    if (button) window.ccChatEvent(button.dataset.image);
+  });
+
+  // После открытия вкладки верхняя панель лимитов может уменьшить высоту истории.
+  // Если читатель уже прокрутил вверх, его позицию не меняем.
+  let previousHeight = window.innerHeight;
+  window.addEventListener('resize', () => {
+    if (window.scrollY + previousHeight >= root.scrollHeight - 2) window.scrollTo(0, root.scrollHeight);
+    previousHeight = window.innerHeight;
   });
 
   // У вывода команды и каждого фрагмента файла свой владелец. В Markdown
@@ -37,6 +57,7 @@
     // Сначала снимаем состояние всех меняющихся узлов, включая перемещённые инструменты.
     const updates = new Map(rows);
     const saved = new Map();
+    const focusedCommands = document.activeElement?.closest('button.commands')?.closest('section');
     for (const [index, node] of nodes) {
       if (updates.get(index) === null) continue;
       blocks(node, index, (key, el) => {
@@ -61,6 +82,7 @@
       }
       if (html !== null) {
         node.innerHTML = html;
+        if (node === focusedCommands) node.querySelector('button.commands')?.focus({ preventScroll: true });
         blocks(node, index, (key, el) => {
           const state = saved.get(key);
           if (!state) return;
@@ -73,6 +95,19 @@
         });
       }
       next = node.nextElementSibling;
+    }
+
+    // Изменение действует на весь чат. Сохраняем на экране именно нажатую сводку.
+    if (toggled) {
+      const button = toggled.row.isConnected && toggled.row.querySelector('button.commands');
+      if (!button) toggled = null;
+      else if (button.dataset.commands !== toggled.action) {
+        const top = toggled.action === 'show' ? Math.min(toggled.top, window.innerHeight / 2) : toggled.top;
+        window.scrollBy(0, button.getBoundingClientRect().top - top);
+        button.focus({ preventScroll: true });
+        toggled = null;
+        return;
+      }
     }
 
     // Когда начало длинной истории уходит за лимит, удерживаем видимое сообщение.

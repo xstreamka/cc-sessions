@@ -39,6 +39,96 @@ class CodexChatPanelTest {
     private fun all(c: Component): List<Component> = listOf(c) +
         if (c is Container) c.components.flatMap(::all) else emptyList()
 
+    @Test fun loaderCoversStartupAndRetryWithoutBlockingTheDraft() {
+        val locale = I18n.localeProvider
+        lateinit var panel: CodexChatPanel
+        lateinit var loader: CodexChatLoader
+        fun awaitHistory() {
+            var visible = true
+            val deadline = System.nanoTime() + 4_000_000_000L
+            while (visible && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+                SwingUtilities.invokeAndWait { visible = loader.isVisible }
+            }
+            assertFalse("History did not replace the loader", visible)
+        }
+
+        SwingUtilities.invokeAndWait {
+            panel = CodexChatPanel({ _, _ -> false }, {}, { _, _ -> }, { _, _ -> }, {}, {})
+        }
+        try {
+            SwingUtilities.invokeAndWait {
+                loader = all(panel).filterIsInstance<CodexChatLoader>().single()
+                assertTrue(loader.isVisible)
+                panel.render(ChatState(items = listOf(ChatItem.Message(false, "partial history"))))
+                assertTrue(loader.isVisible)
+                (panel.preferredFocus as JTextArea).text = "draft"
+                panel.render(ChatState(phase = ChatPhase.FAILED, error = "offline"))
+            }
+            awaitHistory()
+            SwingUtilities.invokeAndWait {
+                panel.render(ChatState())
+                assertTrue(loader.isVisible)
+                panel.render(ChatState(phase = ChatPhase.READY))
+            }
+            awaitHistory()
+            SwingUtilities.invokeAndWait {
+                panel.render(ChatState(phase = ChatPhase.RUNNING))
+                assertFalse(loader.isVisible)
+                assertEquals("draft", (panel.preferredFocus as JTextArea).text)
+            }
+        } finally {
+            SwingUtilities.invokeAndWait {
+                Disposer.dispose(panel)
+                I18n.localeProvider = locale
+            }
+        }
+    }
+
+    @Test fun fallbackTogglesCommandsWithoutTouchingTheDraft() {
+        val locale = I18n.localeProvider
+        lateinit var panel: CodexChatPanel
+        val state = ChatState(listOf(
+            ChatItem.Tool("a", "sample-command", "completed", "sample-output"),
+            ChatItem.Message(false, "sample reply"),
+        ), ChatPhase.RUNNING)
+        fun checkAndToggle(visible: Boolean) {
+            var checked = false
+            val deadline = System.nanoTime() + 4_000_000_000L
+            while (!checked && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+                SwingUtilities.invokeAndWait {
+                    val key = if (visible) "chat.commands.hideAll" else "chat.commands.showAll"
+                    val button = all(panel).filterIsInstance<JButton>().firstOrNull {
+                        it.isVisible && it.text == CcBundle.message(key)
+                    } ?: return@invokeAndWait
+                    val text = all(panel).filterIsInstance<JTextArea>().single { "sample reply" in it.text }.text
+                    assertEquals(visible, "sample-command" in text)
+                    assertEquals(visible, "sample-output" in text)
+                    assertEquals("draft", (panel.preferredFocus as JTextArea).text)
+                    button.doClick(0)
+                    checked = true
+                }
+            }
+            assertTrue("No fallback command toggle", checked)
+        }
+        try {
+            SwingUtilities.invokeAndWait {
+                panel = CodexChatPanel({ _, _ -> false }, {}, { _, _ -> }, { _, _ -> }, {}, {},
+                    onCommands = { panel.render(state.copy(showCommands = it)) })
+                (panel.preferredFocus as JTextArea).text = "draft"
+                panel.render(state)
+            }
+            checkAndToggle(false)
+            checkAndToggle(true)
+        } finally {
+            SwingUtilities.invokeAndWait {
+                Disposer.dispose(panel)
+                I18n.localeProvider = locale
+            }
+        }
+    }
+
     @Test fun onlyImagePasteBypassesIdeEditorPaste() = SwingUtilities.invokeAndWait {
         val clipboard = Clipboard("test")
         val input = ChatInput { clipboard }

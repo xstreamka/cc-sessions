@@ -12,6 +12,7 @@ internal class AcpConversation {
     private val restrictedOutputs = HashSet<String>()
     private val suffixes = HashMap<Int, StringBuilder>()
     private var anonymousRole: Boolean? = null
+    private var turnStart = 0
     private var echo: Echo? = null
     private var delayedImages: Echo? = null
     private val pictured = linkedSetOf<Int>()
@@ -53,6 +54,7 @@ internal class AcpConversation {
         endEcho()
         anonymousRole = null
         history.add(ChatItem.Message(true, text))
+        turnStart = history.size
         for (image in images.take(MAX_IMAGES)) addImage(history.lastIndex, image)
         delayedImages = null
         echo = Echo(text, images)
@@ -276,6 +278,16 @@ internal class AcpConversation {
         return if (choices.isEmpty()) null else ChatSelector(id, current, choices)
     }
 
+    /** При отмене хода адаптер может не прислать отдельный результат каждой команды. */
+    fun cancelPendingTools() {
+        for (index in turnStart until history.size) {
+            val tool = history[index] as? ChatItem.Tool ?: continue
+            if (tool.status == "pending" || tool.status == "in_progress") {
+                history[index] = tool.copy(status = "cancelled")
+            }
+        }
+    }
+
     private fun tool(update: JsonObject) {
         val id = update.nonBlank("toolCallId") ?: return
         endEcho()
@@ -287,6 +299,7 @@ internal class AcpConversation {
         if (content?.restricted == true) restrictedOutputs.add(id)
         val status = when (val value = update.string("status")) {
             "pending", "in_progress", "completed", "failed" -> value
+            "cancelled", "canceled" -> "cancelled"
             else -> previous?.status ?: "pending"
         }
         // content заменяется целиком. В частности, завершение правки часто передаёт только статус.

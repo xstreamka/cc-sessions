@@ -29,10 +29,16 @@ internal data class ChatState(
     val usage: CodexUsage? = null,
     val sessionInUse: Boolean = false,
     val imagePromptRejected: Boolean = false,
+    val showCommands: Boolean = false,
 )
 
 /** Только параметры, явно выбранные пользователем в этом чате. */
-internal data class ChatChoices(val model: String? = null, val effort: String? = null, val speed: String? = null)
+internal data class ChatChoices(
+    val model: String? = null,
+    val effort: String? = null,
+    val speed: String? = null,
+    val showCommands: Boolean = false,
+)
 
 internal interface ChatChoiceStore {
     fun read(id: String): ChatChoices

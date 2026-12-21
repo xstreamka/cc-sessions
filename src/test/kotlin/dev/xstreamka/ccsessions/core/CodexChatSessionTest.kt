@@ -166,6 +166,27 @@ class CodexChatSessionTest {
         assertNull(chat.state().permission)
     }
 
+    @Test fun cancelledTurnStopsOnlyItsUnfinishedCommands() {
+        start()
+        fake.reply(fake.read("session/new"), """{"sessionId":"$id"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.send("run"))
+        val prompt = fake.read("session/prompt")
+        fun status(tool: String, status: String) {
+            push("session/update", """{"sessionId":"$id","update":{"sessionUpdate":"tool_call_update","toolCallId":"$tool","status":"$status"}}""")
+        }
+        status("a", "completed")
+        status("b", "in_progress")
+        status("c", "pending")
+        status("d", "failed")
+        status("b", "canceled")
+        until { chat.state().items.filterIsInstance<ChatItem.Tool>().any { it.status == "cancelled" } }
+        fake.reply(prompt, """{"stopReason":"cancelled"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals(listOf("completed", "cancelled", "cancelled", "failed"),
+            chat.state().items.filterIsInstance<ChatItem.Tool>().map { it.status })
+    }
+
     @Test fun loadAndStreamOnlyThisSession() {
         start(id)
         val load = fake.read("session/load")
@@ -287,6 +308,31 @@ class CodexChatSessionTest {
         {"id":"reasoning_effort","type":"select","currentValue":"$effort","options":[{"value":"high"},{"value":"xhigh"}]},
         {"id":"fast-mode","type":"select","currentValue":"$speed","options":[{"value":"off"},{"value":"fast"}]}
     ]}""".lineSequence().joinToString("")
+
+    @Test fun togglingCommandsDuringATurnIsLocalAndSurvivesReload() {
+        val store = Choices()
+        val create = connectWithChoices(fake, store, null)
+        fake.reply(create, selections("a", "high", "off"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertFalse(chat.state().showCommands)
+        assertTrue(chat.send("run"))
+        val prompt = fake.read("session/prompt")
+        chat.setCommandsVisible(true)
+        assertTrue(chat.state().showCommands)
+        assertEquals(ChatPhase.RUNNING, chat.state().phase)
+        fake.reply(prompt, """{"stopReason":"end_turn"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        chat.close()
+        val next = Agent()
+        val load = connectWithChoices(next, store, id)
+        assertFalse(load.obj("params")!!.has("configOptions"))
+        next.reply(load, selections("a", "high", "off"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.state().showCommands)
+        chat.setCommandsVisible(false)
+        assertEquals(ChatChoices(), store.read(id))
+        assertFalse(chat.state().showCommands)
+    }
 
     @Test fun reloadAppliesConfirmedChoicesEvenBeforeTheFirstPrompt() {
         val store = Choices()
