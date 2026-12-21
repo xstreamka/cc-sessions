@@ -1,0 +1,137 @@
+/* Палитра редактора и общие размеры. Шрифты приходят из настроек IDE. */
+:root {
+  color-scheme: light;
+  --bg: #fff;
+  --fg: #23252a;
+  --muted: #616672;
+  --line: #dfe1e5;
+  --soft: #f5f6f8;
+  --prompt: #edf4ff;
+  --accent: #205ec3;
+  --plus: #166534;
+  --minus: #ad2935;
+  --add: #e4f6e8;
+  --del: #ffeded;
+  --ui: system-ui, sans-serif;
+  --mono: 'JetBrains Mono', monospace;
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
+}
+:root.dark {
+  color-scheme: dark;
+  --bg: #1e1f22;
+  --fg: #dfe1e5;
+  --muted: #a4a9b5;
+  --line: #43454a;
+  --soft: #2b2d30;
+  --prompt: #243650;
+  --accent: #83b4ff;
+  --plus: #8cda9c;
+  --minus: #ff999e;
+  --add: #1f3b2c;
+  --del: #46292e;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 1rem/1.58 var(--ui);
+  overflow-wrap: anywhere;
+}
+main { max-width: 64rem; margin: auto; padding: 1.25rem clamp(12px, 4vw, 40px) 2rem; }
+section + section { padding-top: 1.25rem; }
+section:has(.tool) + section:has(.tool) { padding-top: .35rem; }
+article { padding: 0 .35rem; }
+header { color: var(--muted); font-size: .9rem; font-weight: 600; margin-bottom: .35rem; }
+.user {
+  width: fit-content;
+  max-width: 95%;
+  margin-left: auto;
+  padding: .8rem 1.1rem;
+  background: var(--prompt);
+  border-radius: 12px 12px 3px 12px;
+}
+.thumbnails { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.md:not(:empty) + .thumbnails { margin-top: .5rem; }
+.thumbnails button {
+  display: block; max-width: 100%; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; cursor: zoom-in;
+}
+.thumbnails button:is(:hover, :focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.thumbnails img { display: block; max-width: min(100%, 12rem); max-height: 9rem; border-radius: 6px; }
+.user header, a, .running { color: var(--accent); }
+a { text-underline-offset: .18em; }
+:is(a, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+aside { color: var(--muted); font-size: .9rem; padding: .35rem .7rem; }
+
+/* Markdown */
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+p, ul, ol, blockquote, table, pre { margin: .7rem 0; }
+h2, h3, h4, h5, h6 { font-size: 1.06rem; margin: 1.25rem 0 .55rem; line-height: 1.35; }
+h2 { font-size: 1.35rem; }
+h3 { font-size: 1.18rem; }
+ul, ol { padding-left: 1.65rem; }
+li + li { margin-top: .2rem; }
+hr { border: 0; border-top: 1px solid var(--line); }
+blockquote { border-left: 3px solid var(--line); padding-left: 1rem; color: var(--muted); }
+table { display: block; overflow: auto; border-collapse: collapse; }
+td, th { text-align: left; padding: .35rem .7rem; border: 1px solid var(--line); }
+th { background: var(--soft); }
+pre, code, .path { font: .94rem/1.55 var(--mono); }
+:not(pre) > code { padding: .12em .3em; background: var(--soft); border-radius: 4px; }
+pre {
+  max-height: min(60vh, 36rem);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  padding: .8rem 1rem;
+  background: var(--soft);
+  border-radius: 7px;
+}
+pre[data-lang]::before {
+  content: attr(data-lang);
+  display: block;
+  font: .85rem/1.5 var(--ui);
+  color: var(--muted);
+  margin-bottom: .55rem;
+}
+
+/* Команды, пути и изменения */
+.tool { border-radius: 7px; color: var(--muted); }
+.tool[open] { box-shadow: inset 0 0 0 1px var(--line); }
+summary {
+  cursor: pointer;
+  display: flex;
+  align-items: baseline;
+  gap: .6rem;
+  padding: .45rem .7rem;
+  border-radius: 6px;
+  font-size: .94rem;
+}
+summary:hover { background: var(--soft); }
+summary::before {
+  content: '';
+  flex: none;
+  width: .48em;
+  height: .48em;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-.1em) rotate(-45deg);
+}
+details[open] > summary::before { transform: translateY(-.25em) rotate(45deg); }
+.title, .path { min-width: 0; flex: 1; color: var(--fg); }
+.tool:not([open]) .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.files, .status, .plus, .minus { font-size: .88rem; font-variant-numeric: tabular-nums; }
+.status { max-width: 35%; }
+.tool pre { margin: 0; color: var(--fg); }
+.file { border-top: 1px solid var(--line); }
+.diff { padding: .4rem 0; }
+.diff > span { display: block; padding: 0 .8rem 0 2em; text-indent: -1.2em; }
+.add { background: var(--add); }
+.del { background: var(--del); }
+.plus, .add, .completed { color: var(--plus); }
+.minus, .del, .failed { color: var(--minus); }
+.skip { color: var(--muted); font-style: italic; }

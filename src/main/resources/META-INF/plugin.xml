@@ -100,6 +100,8 @@
                     factoryClass="dev.xstreamka.ccsessions.ide.SessionsToolWindowFactory"/>
 
         <fileEditorProvider implementation="dev.xstreamka.ccsessions.ide.TranscriptEditorProvider"/>
+        <fileEditorProvider implementation="dev.xstreamka.ccsessions.ide.CodexChatEditorProvider"/>
+        <fileIconProvider implementation="dev.xstreamka.ccsessions.ide.CodexChatIconProvider"/>
 
         <postStartupActivity implementation="dev.xstreamka.ccsessions.ide.CcStartup"/>
 

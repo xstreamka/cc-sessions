@@ -36,6 +36,16 @@ class CcConfigurable : BoundConfigurable("CC Sessions") {
                     claude = checkBox("Claude Code").bindSelected(s::claudeEnabled)
                     codex = checkBox("Codex").bindSelected(s::codexEnabled)
                 }
+                row(CcBundle.message("chat.settings.open")) {
+                    comboBox(listOf("terminal", "chat"), textListCellRenderer { it?.let { mode -> CcBundle.message("chat.mode.$mode") } })
+                        .bindItem({ if (s.codexChat) "chat" else "terminal" }, { s.codexChat = it == "chat" })
+                        .comment(CcBundle.message("chat.settings.open.comment"))
+                }.enabledIf(codex.selected)
+                row(CcBundle.message("chat.settings.adapter")) {
+                    textField().bindText({ s.codexAdapter.orEmpty() }, { s.codexAdapter = it.trim() })
+                        .columns(COLUMNS_LARGE)
+                        .comment(CcBundle.message("chat.settings.adapter.comment"))
+                }.enabledIf(codex.selected)
                 row(CcBundle.message("settings.codex.command")) {
                     textField().bindText({ s.codexCommand.orEmpty() }, { s.codexCommand = it.trim().ifBlank { "codex" } })
                         .columns(COLUMNS_LARGE)

@@ -172,6 +172,8 @@ class SessionsPanel(
         val rename = SessionActions.Rename()
         val popup = DefaultActionGroup(
             resume,
+            SessionActions.OpenCodex(chat = true),
+            SessionActions.OpenCodex(chat = false),
             SessionActions.Fork(),
             open,
             Separator.getInstance(),

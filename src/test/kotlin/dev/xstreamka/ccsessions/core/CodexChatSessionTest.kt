@@ -1,0 +1,478 @@
+package dev.xstreamka.ccsessions.core
+
+import com.google.gson.JsonObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+class CodexChatSessionTest {
+    private val id = "01911111-2222-7333-8444-555555555555"
+    private val pool = Executors.newScheduledThreadPool(2)
+    private val fake = Agent()
+    private lateinit var chat: CodexChatSession
+
+    @After fun cleanup() {
+        if (::chat.isInitialized) chat.close()
+        fake.destroy()
+        pool.shutdownNow()
+    }
+
+    private fun start(existing: String? = null, fork: Boolean = false, images: Boolean = false) {
+        chat = CodexChatSession(pool, { ChatLaunch(fake, "/mock") }, existing, fork) {}
+        chat.start()
+        val init = fake.read("initialize")
+        assertEquals(1L, init.obj("params")!!.long("protocolVersion"))
+        fake.reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":$images},"sessionCapabilities":{"fork":{}}}}""")
+    }
+
+    private fun until(f: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+        while (!f() && System.nanoTime() < deadline) Thread.sleep(5)
+        assertTrue("Unexpected state: ${chat.state().phase} ${chat.state().error}", f())
+    }
+
+    @Test fun imagePromptsIncludeNativeBlocksWithOrWithoutText() {
+        start(images = true)
+        fake.reply(fake.read("session/new"), """{"sessionId":"$id"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        val a = ChatImage("YQ==", ChatThumbnail(null))
+        val b = ChatImage("Yg==", ChatThumbnail(null))
+        assertTrue(chat.send("describe", listOf(a, b)))
+        val request = fake.read("session/prompt")
+        val prompt = request.obj("params")!!.arr("prompt")!!
+        assertEquals(3, prompt.size())
+        assertEquals("describe", prompt[0].asJsonObject.str("text"))
+        for ((i, image) in listOf(a, b).withIndex()) {
+            val item = prompt[i + 1].asJsonObject
+            assertEquals("image", item.str("type"))
+            assertEquals("image/png", item.str("mimeType"))
+            assertEquals(image.data, item.str("data"))
+            assertFalse(item.has("uri"))
+        }
+        assertFalse(chat.state().toString().contains(a.data))
+        fake.reply(request, """{"stopReason":"end_turn"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.send("", listOf(b)))
+        val imagesOnly = fake.read("session/prompt").obj("params")!!.arr("prompt")!!
+        assertEquals(1, imagesOnly.size())
+        assertEquals(b.data, imagesOnly[0].asJsonObject.str("data"))
+    }
+
+    @Test fun rejectedImageIsNotShownAsSent() {
+        start(images = true)
+        val options = """[{"type":"select","id":"model","category":"model","currentValue":"a","options":[{"value":"a"},{"value":"b"}]}]"""
+        fake.reply(fake.read("session/new"), """{"sessionId":"$id","configOptions":$options}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.send("caption", listOf(ChatImage("YQ==", ChatThumbnail(null)))))
+        val request = fake.read("session/prompt")
+        fake.write("""{"jsonrpc":"2.0","id":${request.get("id")},"error":{"code":-32602,"message":"invalid"}}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertNotNull(chat.state().error)
+        assertTrue(chat.state().imagePromptRejected)
+        assertTrue(chat.state().items.isEmpty())
+        chat.configure("model", "b")
+        fake.reply(fake.read("session/set_config_option"), """{"configOptions":$options}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.state().imagePromptRejected)
+        assertTrue(chat.send("again", listOf(ChatImage("YQ==", ChatThumbnail(null)))))
+        fake.reply(fake.read("session/prompt"), """{"stopReason":"max_tokens"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertFalse(chat.state().imagePromptRejected)
+        assertEquals(1, chat.state().items.size)
+    }
+
+    @Test fun connectionLossIsNotAConfirmedRejection() {
+        start(images = true)
+        fake.reply(fake.read("session/new"), """{"sessionId":"$id"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.send("caption", listOf(ChatImage("YQ==", ChatThumbnail(null)))))
+        fake.read("session/prompt")
+        fake.destroy()
+        until { chat.state().phase == ChatPhase.FAILED }
+        assertFalse(chat.state().imagePromptRejected)
+        assertEquals(1, chat.state().items.size)
+    }
+
+    @Test fun neverSilentlyDropAnImageForTextOnlyAdapter() {
+        start()
+        fake.reply(fake.read("session/new"), """{"sessionId":"$id"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertFalse(chat.send("keep draft", listOf(ChatImage("YQ==", ChatThumbnail(null)))))
+        assertEquals(I18n.msg("chat.image.unsupported"), chat.state().error)
+        assertTrue(chat.state().items.isEmpty())
+        assertTrue(chat.send("only text"))
+        assertEquals("only text", fake.read("session/prompt").obj("params")!!.arr("prompt")!!.single().asJsonObject.str("text"))
+    }
+
+    @Test fun busySessionCanBeRetriedWithTheSameId() {
+        val next = Agent()
+        val agents = ArrayDeque(listOf(fake, next))
+        chat = CodexChatSession(pool, { ChatLaunch(agents.removeFirst(), "/mock") }, id, false) {}
+        fun connect(agent: Agent): JsonObject {
+            chat.start()
+            agent.reply(agent.read("initialize"), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""")
+            val load = agent.read("session/load")
+            assertEquals(id, load.obj("params")!!.str("sessionId"))
+            return load
+        }
+        try {
+            val request = connect(fake)
+            fake.write("""{"jsonrpc":"2.0","id":${request.get("id")},"error":{"code":-32600,"data":{"reason":"thread_active_writer"}}}""")
+            until { chat.state().phase == ChatPhase.FAILED }
+            assertTrue(chat.state().sessionInUse)
+            assertFalse(chat.send("not sent"))
+            val second = connect(next)
+            assertFalse(chat.state().sessionInUse)
+            next.reply(second, "{}")
+            until { chat.state().phase == ChatPhase.READY }
+            assertEquals(id, chat.sessionId)
+            assertNull(chat.state().error)
+        } finally {
+            next.destroy()
+        }
+    }
+
+    @Test fun newPromptPermissionAndCancel() {
+        start()
+        val create = fake.read("session/new")
+        assertEquals("/mock", create.obj("params")!!.str("cwd"))
+        fake.reply(create, """{"sessionId":"$id"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals(id, chat.sessionId)
+        assertTrue(chat.send("hello"))
+        assertFalse(chat.send("duplicate"))
+        val prompt = fake.read("session/prompt")
+        assertEquals("hello", prompt.obj("params")!!.arr("prompt")!![0].asJsonObject.str("text"))
+        fake.write("""{"jsonrpc":"2.0","id":97,"method":"session/request_permission","params":{"sessionId":"$id","toolCall":{"title":"edit","toolCallId":"a"},"options":[{"optionId":"yes","kind":"allow_once","name":"Allow"}]}}""")
+        until { chat.state().permission != null }
+        val permission = chat.state().permission!!
+        chat.answer("wrong", "yes")
+        assertNotNull(chat.state().permission)
+        chat.answer(permission.id, "yes")
+        val reply = fake.read(null)
+        assertEquals(97L, reply.long("id"))
+        assertEquals("yes", reply.obj("result")!!.obj("outcome")!!.str("optionId"))
+        chat.stop()
+        assertEquals(id, fake.read("session/cancel").obj("params")!!.str("sessionId"))
+        fake.reply(prompt, """{"stopReason":"cancelled"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertNull(chat.state().permission)
+    }
+
+    @Test fun loadAndStreamOnlyThisSession() {
+        start(id)
+        val load = fake.read("session/load")
+        assertEquals(id, load.obj("params")!!.str("sessionId"))
+        fun chunk(session: String, text: String) {
+            fake.write("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"$text"}}}}""")
+        }
+        chunk("another", "wrong")
+        chunk(id, "correct")
+        fake.reply(load, "{}")
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals("correct", (chat.state().items.single() as ChatItem.Message).text)
+        chat.send("second turn")
+        val prompt = fake.read("session/prompt")
+        chunk(id, "one")
+        chunk(id, " two")
+        fake.reply(prompt, """{"stopReason":"end_turn"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals("one two", (chat.state().items.last() as ChatItem.Message).text)
+        assertEquals(3, chat.state().items.size)
+    }
+
+    @Test fun forkBindsNewIdAndLoadsHistory() {
+        start(id, fork = true)
+        val fork = fake.read("session/fork")
+        val other = id.dropLast(1) + "6"
+        fake.reply(fork, """{"sessionId":"$other"}""")
+        val load = fake.read("session/load")
+        assertEquals(other, load.obj("params")!!.str("sessionId"))
+        fake.reply(load, "{}")
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals(other, chat.sessionId)
+    }
+
+    @Test fun failureAfterNewKeepsIdAndWorkingDirectoryForResume() {
+        start()
+        fake.reply(fake.read("session/new"), """{"sessionId":"$id"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        fake.destroy()
+        until { chat.state().phase == ChatPhase.FAILED }
+        assertEquals(id, chat.sessionId)
+        assertEquals("/mock", chat.cwd)
+    }
+
+    @Test fun closeDuringLaunchStillChecksDescendants() {
+        val starting = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        chat = CodexChatSession(pool, {
+            starting.countDown()
+            check(release.await(4, TimeUnit.SECONDS))
+            ChatLaunch(fake, "/mock")
+        }, null, false) {}
+        chat.start()
+        assertTrue(starting.await(4, TimeUnit.SECONDS))
+        chat.close()
+        release.countDown()
+        until { !fake.isAlive }
+        assertTrue(fake.checkedDescendants)
+        assertNull(chat.sessionId)
+    }
+
+    @Test fun cantSendBeforeReadyOrAfterSetupError() {
+        start()
+        val create = fake.read("session/new")
+        assertFalse(chat.send("ignore"))
+        fake.reply(create, """{"sessionId":"not-a-uuid"}""")
+        until { chat.state().phase == ChatPhase.FAILED }
+        assertTrue(chat.state().items.isEmpty())
+        assertNull(chat.sessionId)
+    }
+
+    @Test fun queuedApprovalsAreBoundToOneSessionAndTurn() {
+        start(id)
+        fake.reply(fake.read("session/load"), "{}")
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.send("edits"))
+        val turn = fake.read("session/prompt")
+        fun ask(session: String, request: Int) = fake.write(
+            """{"jsonrpc":"2.0","id":$request,"method":"session/request_permission","params":{"sessionId":"$session",
+            "toolCall":{"title":"Action $request","toolCallId":"call$request"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}""".replace("\n", ""),
+        )
+        ask("foreign", 11)
+        assertEquals("cancelled", fake.read(null).obj("result")!!.obj("outcome")!!.str("outcome"))
+        ask(id, 12)
+        ask(id, 13)
+        until { chat.state().permission != null }
+        val first = chat.state().permission!!.id
+        chat.answer(first, null)
+        assertEquals(12L, fake.read(null).long("id"))
+        until { chat.state().permission != null && chat.state().permission!!.id != first }
+        chat.answer(first, "allow")
+        assertNotNull(chat.state().permission)
+        chat.stop()
+        val cancelled = fake.read(null)
+        assertEquals(13L, cancelled.long("id"))
+        assertEquals("cancelled", cancelled.obj("result")!!.obj("outcome")!!.str("outcome"))
+        fake.read("session/cancel")
+        fake.reply(turn, """{"stopReason":"cancelled"}""")
+        until { chat.state().phase == ChatPhase.READY }
+    }
+
+    @Test fun configUsesOnlyOptionsReportedByAdapter() {
+        start(id)
+        val load = fake.read("session/load")
+        fun options(model: String) = """{"configOptions":[{"type":"select","id":"model","category":"model","currentValue":"$model","options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]}"""
+        fake.reply(load, options("a"))
+        until { chat.state().phase == ChatPhase.READY }
+        chat.configure("mode", "other")
+        chat.configure("model", "unknown")
+        chat.configure("model", "b")
+        val change = fake.read("session/set_config_option")
+        assertEquals("b", change.obj("params")!!.str("value"))
+        assertFalse(chat.send("blocked"))
+        fake.reply(change, options("b"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals("b", chat.state().config.model?.current)
+    }
+
+    private fun startWithUsage() {
+        chat = CodexChatSession(pool, { ChatLaunch(fake, "/mock") }, null, false) {}
+        chat.start()
+        fake.reply(fake.read("initialize"), """{"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}},"quota":{}}}""")
+        fake.reply(fake.read("session/new"), """{"sessionId":"$id"}""")
+        until { chat.state().phase == ChatPhase.READY }
+    }
+
+    private fun account(email: String) =
+        """{"state":"authenticated","accounts":[{"active":true,"email":"$email","label":"ChatGPT Prolite"}]}"""
+    private fun quota(used: Int) =
+        """{"pools":[{"poolId":"codex","meters":[{"meterId":"primary","window":"P7D","usedPercent":$used}]}]}"""
+    private fun push(method: String, data: String) =
+        fake.write("""{"jsonrpc":"2.0","method":"$method","params":$data}""")
+
+    @Test fun delayedAuthAndLiveQuotaStayOutOfConversation() {
+        startWithUsage()
+        fake.reply(fake.read("auth/status"), """{"state":"unknown"}""")
+        fake.reply(fake.read("quota/status"), quota(19))
+        until { chat.state().usage?.limits?.singleOrNull()?.remaining == 81 }
+        push("_auth/status_update", """{"authStatus":{"kind":"account","account":{"email":"a@example.test","plan":"prolite"}}}""")
+        until { chat.state().usage?.account?.identity == "a@example.test" }
+        val verified = fake.read("quota/status")
+        push("auth/status_update", account("a@example.test"))
+        push("quota/status_update", quota(39))
+        fake.reply(verified, quota(50))
+        until { chat.state().usage?.limits?.singleOrNull()?.remaining == 61 }
+        val state = chat.state()
+        assertEquals("ChatGPT Pro", state.usage?.account?.plan)
+        assertTrue(state.items.isEmpty())
+        assertFalse(state.toString().contains("a@example.test"))
+        assertTrue(chat.send("text"))
+        val req = fake.read("session/prompt")
+        assertFalse(req.toString().contains("a@example.test"))
+        fake.reply(req, """{"stopReason":"end_turn"}""")
+    }
+
+    @Test fun staleRepliesCannotOverwritePushOrLogout() {
+        startWithUsage()
+        val auth = fake.read("auth/status")
+        val limits = fake.read("quota/status")
+        push("auth/status_update", account("new@example.test"))
+        push("quota/status_update", quota(11))
+        fake.reply(auth, account("old@example.test"))
+        fake.reply(limits, quota(90))
+        until { chat.state().usage?.loading == false }
+        assertEquals("new@example.test", chat.state().usage?.account?.identity)
+        assertEquals(89, chat.state().usage?.limits?.single()?.remaining)
+        chat.refreshUsage()
+        chat.refreshUsage()
+        val secondAuth = fake.read("auth/status")
+        val secondLimits = fake.read("quota/status")
+        push("auth/status_update", """{"state":"unauthenticated"}""")
+        fake.reply(secondAuth, account("new@example.test"))
+        fake.reply(secondLimits, quota(5))
+        until { chat.state().usage?.loading == false }
+        assertNull(chat.state().usage?.account)
+        assertTrue(chat.state().usage!!.limits.isEmpty())
+        chat.close()
+        assertNull(chat.state().usage)
+    }
+
+    @Test fun quotaErrorDoesNotFailChatAndRefreshRecovers() {
+        startWithUsage()
+        fake.reply(fake.read("auth/status"), account("a@example.test"))
+        val limits = fake.read("quota/status")
+        fake.write("""{"jsonrpc":"2.0","id":${limits.get("id")},"error":{"code":-32603,"message":"offline"}}""")
+        until { chat.state().usage?.failed == true }
+        assertEquals(ChatPhase.READY, chat.state().phase)
+        assertNull(chat.state().error)
+        assertEquals("a@example.test", chat.state().usage?.account?.identity)
+        chat.refreshUsage()
+        fake.reply(fake.read("auth/status"), account("a@example.test"))
+        fake.reply(fake.read("quota/status"), quota(80))
+        until { chat.state().usage?.limits?.singleOrNull()?.remaining == 20 }
+        assertFalse(chat.state().usage!!.failed)
+    }
+
+    @Test fun changingAccountDropsPreviousQuotaAndReadsNewOne() {
+        startWithUsage()
+        fake.reply(fake.read("auth/status"), account("first@example.test"))
+        fake.reply(fake.read("quota/status"), quota(19))
+        until { chat.state().usage?.limits?.singleOrNull()?.remaining == 81 }
+        push("auth/status_update", account("second@example.test"))
+        val next = fake.read("quota/status")
+        assertEquals("second@example.test", chat.state().usage?.account?.identity)
+        assertTrue(chat.state().usage!!.limits.isEmpty())
+        fake.reply(next, quota(3))
+        until { chat.state().usage?.limits?.singleOrNull()?.remaining == 97 }
+    }
+
+    @Test fun refreshesWhenTheWindowResetsWithoutSendingAPrompt() {
+        startWithUsage()
+        fake.reply(fake.read("auth/status"), account("a@example.test"))
+        val read = fake.read("quota/status")
+        val reset = java.time.Instant.now().plusMillis(700)
+        fake.reply(read, quota(99).replace("99", """99,"resetsAt":"$reset""""))
+        val afterReset = fake.read("quota/status")
+        assertFalse(java.time.Instant.now().isBefore(reset))
+        fake.reply(afterReset, quota(0))
+        until { chat.state().usage?.limits?.singleOrNull()?.remaining == 100 }
+        assertTrue(chat.state().items.isEmpty())
+    }
+
+    @Test fun firstAuthPushInvalidatesAnOutstandingAnonymousQuotaRequest() {
+        startWithUsage()
+        val auth = fake.read("auth/status")
+        val previous = fake.read("quota/status")
+        push("auth/status_update", account("current@example.test"))
+        fake.reply(auth, account("previous@example.test"))
+        fake.reply(previous, quota(80))
+        val next = fake.read("quota/status")
+        assertTrue(chat.state().usage!!.limits.isEmpty())
+        fake.reply(next, quota(1))
+        until { chat.state().usage?.limits?.singleOrNull()?.remaining == 99 }
+        assertEquals("current@example.test", chat.state().usage?.account?.identity)
+    }
+
+    @Test fun nextWindowIsStillRefreshedAfterAnError() {
+        startWithUsage()
+        fake.reply(fake.read("auth/status"), account("a@example.test"))
+        val initial = fake.read("quota/status")
+        val now = java.time.Instant.now()
+        fake.reply(initial, """{"pools":[{"poolId":"codex","meters":[
+            {"window":"PT5H","usedPercent":81,"resetsAt":"${now.plusMillis(650)}"},
+            {"window":"P7D","usedPercent":10,"resetsAt":"${now.plusMillis(2170)}"}]}]}""".replace("\n", ""))
+        val refresh = fake.read("quota/status")
+        fake.write("""{"jsonrpc":"2.0","id":${refresh.get("id")},"error":{"code":-32603,"message":"offline"}}""")
+        until { chat.state().usage?.failed == true }
+        fake.reply(fake.read("quota/status"), quota(0))
+        until { chat.state().usage?.limits?.singleOrNull()?.remaining == 100 }
+        assertFalse(chat.state().usage!!.failed)
+    }
+
+    @Test fun failedAccountReadDoesNotInvalidateSuccessfulQuota() {
+        startWithUsage()
+        val auth = fake.read("auth/status")
+        fake.write("""{"jsonrpc":"2.0","id":${auth.get("id")},"error":{"code":-32603,"message":"offline"}}""")
+        fake.reply(fake.read("quota/status"), quota(30))
+        until { chat.state().usage?.accountFailed == true }
+        assertFalse(chat.state().usage!!.failed)
+        assertEquals(70, chat.state().usage!!.limits.single().remaining)
+        assertTrue(chat.state().error == null)
+    }
+
+    @Test fun expiredReplyDuringManualRefreshDoesNotCancelReset() {
+        startWithUsage()
+        fake.reply(fake.read("auth/status"), account("a@example.test"))
+        val first = fake.read("quota/status")
+        val reset = java.time.Instant.now().plusMillis(700)
+        val old = quota(99).replace("99", """99,"resetsAt":"${reset}"""")
+        fake.reply(first, old)
+        until { chat.state().usage?.loading == false }
+        chat.refreshUsage()
+        fake.reply(fake.read("auth/status"), account("a@example.test"))
+        val pending = fake.read("quota/status")
+        // Ответ ручного обновления приходит уже после срабатывания таймера сброса.
+        pool.schedule({}, 1300, TimeUnit.MILLISECONDS).get(3, TimeUnit.SECONDS)
+        fake.reply(pending, old)
+        fake.reply(fake.read("quota/status"), quota(0))
+        until { chat.state().usage?.limits?.singleOrNull()?.remaining == 100 }
+    }
+
+    private class Agent : Process() {
+        private val commands = PipedInputStream(32768)
+        private val stdin = PipedOutputStream(commands)
+        private val stdout = PipedInputStream(32768)
+        private val events = PipedOutputStream(stdout)
+        private val reader = commands.bufferedReader()
+        private val ended = CountDownLatch(1)
+        @Volatile var checkedDescendants = false
+        override fun descendants(): java.util.stream.Stream<ProcessHandle> {
+            checkedDescendants = true
+            return java.util.stream.Stream.empty()
+        }
+        override fun getInputStream() = stdout
+        override fun getOutputStream() = stdin
+        override fun getErrorStream() = InputStream.nullInputStream()
+        override fun waitFor(): Int { ended.await(); return 0 }
+        override fun exitValue() = if (ended.count == 0L) 0 else throw IllegalThreadStateException()
+        override fun destroy() { ended.countDown(); events.close(); stdin.close() }
+        fun read(method: String?): JsonObject {
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+            while (!reader.ready() && System.nanoTime() < until) Thread.sleep(5)
+            assertTrue("Missing request $method", reader.ready())
+            val obj = parseObject(reader.readLine())!!
+            assertEquals(method, obj.str("method"))
+            return obj
+        }
+        fun write(s: String) { events.write((s+"\n").toByteArray()); events.flush() }
+        fun reply(request: JsonObject, result: String) = write("""{"jsonrpc":"2.0","id":${request.get("id")},"result":$result}""")
+    }
+}

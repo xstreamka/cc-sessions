@@ -60,6 +60,19 @@ class CodexSessionsTest {
         }
     }
 
+    @Test fun approvingInChatDoesNotReplayAnOldFinishFromDisk() {
+        val tracker = CodexTransitions()
+        val finished = LiveState(key, LiveStatus.IDLE, 0, 100, turnEnded = true)
+        val waiting = LiveState(key, LiveStatus.WAITING_PERMISSION, 300, 300)
+        val stored = mapOf(key to finished)
+        tracker.update(stored, 200)
+        val requests = mapOf(key to waiting)
+        assertEquals(waiting, tracker.update(stored, 300, requests).single().after)
+        assertTrue(tracker.update(stored, 310, requests).isEmpty())
+        assertTrue(tracker.update(stored, 320).isEmpty())
+        assertEquals(1, tracker.update(mapOf(key to finished.copy(updatedAt = 330)), 330).size)
+    }
+
     @Test fun liveNotificationsAndFirstScan() {
         val tracker = CodexTransitions()
         val idle = LiveState(key, LiveStatus.IDLE, 0, 100, turnEnded = true)

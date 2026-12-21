@@ -21,7 +21,7 @@ import dev.xstreamka.ccsessions.core.OpenTabsList
 import java.util.concurrent.CancellationException
 
 /**
- * Что было открыто плагином в проекте: вкладки сессий (claude), вкладки транскриптов и панель CC Sessions.
+ * Что было открыто плагином в проекте: вкладки сессий (терминал или чат), вкладки транскриптов и панель CC Sessions.
  * Платформа сама их после перезапуска не возвращает (вкладки — виртуальные файлы в памяти, панель не
  * переоткрывается), поэтому список ведём сами и храним в workspace проекта.
  *
@@ -39,8 +39,10 @@ class CcOpenTabs(private val project: Project) : PersistentStateComponent<CcOpen
 
     /** Сериализуемый вид состояния; каждый [getState] — отдельная копия, ни с кем не разделяется. */
     class S {
-        /** id сессий, открытых плагином во вкладках терминала, в порядке открытия. Форки (id неизвестен) не попадают. */
+        /** id открытых сессий в порядке открытия. */
         var sessions: MutableList<String> = ArrayList()
+        /** Подмножество sessions, открытое в чате. Остальные вкладки восстановятся в терминале. */
+        var chatSessions: MutableList<String> = ArrayList()
         /** id сессий, чьи транскрипты открыты во вкладках редактора, в порядке открытия. */
         var transcripts: MutableList<String> = ArrayList()
         /** Панель CC Sessions была видна, когда проект закрывали. */
@@ -49,6 +51,7 @@ class CcOpenTabs(private val project: Project) : PersistentStateComponent<CcOpen
         var closedAt: Long = 0
     }
 
+    @Volatile private var chatSessions: Set<String> = emptySet()
     @Volatile private var sessions: List<String> = emptyList()
     @Volatile private var transcripts: List<String> = emptyList()
     @Volatile private var panelVisible = false
@@ -72,6 +75,7 @@ class CcOpenTabs(private val project: Project) : PersistentStateComponent<CcOpen
 
     override fun getState(): S = S().also {
         it.sessions = ArrayList(sessions)
+        it.chatSessions = ArrayList(chatSessions)
         it.transcripts = ArrayList(transcripts)
         it.panelVisible = panelVisible
         it.closedAt = closedAt
@@ -79,6 +83,7 @@ class CcOpenTabs(private val project: Project) : PersistentStateComponent<CcOpen
 
     override fun loadState(state: S) {
         sessions = OpenTabsList.normalized(state.sessions)
+        chatSessions = state.chatSessions.intersect(sessions.toSet())
         transcripts = OpenTabsList.normalized(state.transcripts)
         panelVisible = state.panelVisible
         closedAt = state.closedAt
@@ -87,7 +92,10 @@ class CcOpenTabs(private val project: Project) : PersistentStateComponent<CcOpen
     /** Проект закрывается или IDE выходит: вкладки закрывает платформа, а не пользователь. */
     fun isClosing(): Boolean = closing || appExiting || project.isDisposed
 
-    fun sessionOpened(sessionId: String) = onEdt { sessions = OpenTabsList.added(sessions, sessionId) }
+    fun sessionOpened(sessionId: String, chat: Boolean = false) = onEdt {
+        sessions = OpenTabsList.added(sessions, sessionId)
+        chatSessions = if (chat) chatSessions + sessionId else chatSessions - sessionId
+    }
 
     /** Во вкладке сессии [oldId] сделали `/clear` или `/resume` — дальше вкладка принадлежит [newId] (её и восстанавливаем). */
     fun sessionReplaced(oldId: String, newId: String) = onEdt { sessions = OpenTabsList.replaced(sessions, oldId, newId) }
@@ -97,7 +105,10 @@ class CcOpenTabs(private val project: Project) : PersistentStateComponent<CcOpen
      * [stillOpen] перепроверяется на EDT: если за это время сессию снова открыли, запись остаётся.
      */
     fun sessionClosed(sessionId: String, stillOpen: () -> Boolean) = removeLater {
-        if (!stillOpen()) sessions = OpenTabsList.removed(sessions, sessionId)
+        if (!stillOpen()) {
+            sessions = OpenTabsList.removed(sessions, sessionId)
+            chatSessions = chatSessions - sessionId
+        }
     }
 
     fun transcriptOpened(sessionId: String) = onEdt { transcripts = OpenTabsList.added(transcripts, sessionId) }
@@ -149,12 +160,14 @@ class CcOpenTabs(private val project: Project) : PersistentStateComponent<CcOpen
         if (sessionIds.isEmpty() && transcriptIds.isEmpty()) return
         removeLater {
             sessions = OpenTabsList.removedAll(sessions, sessionIds.filterNot(sessionOpen))
+            chatSessions = chatSessions.intersect(sessions.toSet())
             transcripts = OpenTabsList.removedAll(transcripts, transcriptIds.filterNot(transcriptOpen))
         }
     }
 
     /** Списки для чтения (восстановление при старте). */
     fun sessions(): List<String> = sessions
+    fun isChat(id: String) = id in chatSessions
     fun transcripts(): List<String> = transcripts
     fun panelVisible(): Boolean = panelVisible
 

@@ -65,15 +65,29 @@ class CodexTransitions {
     private var watchingSince = 0L
     private var previous: Map<String, LiveState>? = null
 
-    fun update(next: Map<String, LiveState>, now: Long): List<LiveTransition> {
+    private var lastApprovals: Map<String, LiveState> = emptyMap()
+
+    fun update(
+        next: Map<String, LiveState>, now: Long, approvals: Map<String, LiveState> = emptyMap(),
+    ): List<LiveTransition> {
         val old = previous
+        val previousApprovals = lastApprovals
+        // Не подменяем историю на диске состоянием ACP: после ответа на запрос в журнале
+        // ещё может быть прежний завершённый ход. Его не нужно анонсировать второй раз.
         previous = next
+        lastApprovals = approvals
         if (old == null) {
             watchingSince = now
             return emptyList()
         }
-        return next.values.mapNotNull { state ->
+        val requests = approvals.values.mapNotNull { request ->
+            val before = previousApprovals[request.sessionId] ?: old[request.sessionId]
+            if (before?.status == LiveStatus.WAITING_PERMISSION) null else LiveTransition(before, request)
+        }
+        return requests + next.values.mapNotNull { state ->
+            if (state.sessionId in approvals) return@mapNotNull null
             val before = old[state.sessionId]
+            if (state.status == LiveStatus.WAITING_PERMISSION && state.sessionId in previousApprovals) return@mapNotNull null
             if (state == before || (before == null && state.updatedAt < maxOf(watchingSince, now - 30_000))) return@mapNotNull null
             val finished = state.turnEnded && state.status == LiveStatus.IDLE &&
                 (before?.turnEnded != true || before.updatedAt != state.updatedAt)
@@ -82,7 +96,10 @@ class CodexTransitions {
         }
     }
 
-    fun clear() { previous = null }
+    fun clear() {
+        previous = null
+        lastApprovals = emptyMap()
+    }
 }
 
 /** Поиск только по видимым сообщениям. В сыром журнале есть также служебные инструкции и поля протокола. */

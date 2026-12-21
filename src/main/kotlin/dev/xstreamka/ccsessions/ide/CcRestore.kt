@@ -210,7 +210,9 @@ object CcRestore {
                 if (!CcSettings.enabled(s.id)) continue
                 // Проверка ещё раз — в момент запуска вкладки (на EDT): проект могли начать закрывать, а сессию —
                 // открыть в другом проекте, восстановление которого запустило вкладку раньше
-                safely("session ${s.id}") { launcher.resume(s, meta[s.id]?.alias, skip = { skipLaunch(project, tabs, s.id) }) }
+                safely("session ${s.id}") {
+                    launcher.resume(s, meta[s.id]?.alias, skip = { skipLaunch(project, tabs, s.id) }, chat = tabs.isChat(s.id))
+                }
             }
         }
     }

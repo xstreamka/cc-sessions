@@ -1,0 +1,257 @@
+package dev.xstreamka.ccsessions.ide
+
+import com.intellij.ide.KeyboardAwareFocusOwner
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.project.ProjectManager
+import dev.xstreamka.ccsessions.core.CodexIds
+import com.intellij.testFramework.ApplicationRule
+import dev.xstreamka.ccsessions.core.ChatConfig
+import dev.xstreamka.ccsessions.core.ChatItem
+import dev.xstreamka.ccsessions.core.ChatOption
+import dev.xstreamka.ccsessions.core.ChatPermission
+import dev.xstreamka.ccsessions.core.ChatPhase
+import dev.xstreamka.ccsessions.core.ChatSelector
+import dev.xstreamka.ccsessions.core.ChatState
+import dev.xstreamka.ccsessions.core.I18n
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import java.awt.Component
+import java.awt.Container
+import java.awt.datatransfer.Clipboard
+import java.awt.datatransfer.DataFlavor
+import java.awt.datatransfer.StringSelection
+import java.awt.datatransfer.Transferable
+import java.awt.event.ActionEvent
+import java.awt.event.InputEvent
+import java.awt.event.KeyEvent
+import java.awt.image.BufferedImage
+import javax.swing.JButton
+import javax.swing.JComboBox
+import javax.swing.JTextArea
+import javax.swing.SwingUtilities
+import javax.swing.TransferHandler
+
+class CodexChatPanelTest {
+    @get:Rule val app = ApplicationRule()
+
+    private fun all(c: Component): List<Component> = listOf(c) +
+        if (c is Container) c.components.flatMap(::all) else emptyList()
+
+    @Test fun onlyImagePasteBypassesIdeEditorPaste() = SwingUtilities.invokeAndWait {
+        val clipboard = Clipboard("test")
+        val input = ChatInput { clipboard }
+        fun skip(key: Int = KeyEvent.VK_V, modifiers: Int = InputEvent.CTRL_DOWN_MASK) =
+            input.skipKeyEventDispatcher(KeyEvent(input, KeyEvent.KEY_PRESSED, 0, modifiers, key, KeyEvent.CHAR_UNDEFINED))
+        clipboard.setContents(StringSelection("text"), null)
+        assertFalse(skip())
+        clipboard.setContents(object : Transferable {
+            override fun getTransferDataFlavors() = arrayOf(DataFlavor.imageFlavor)
+            override fun isDataFlavorSupported(flavor: DataFlavor) = flavor == DataFlavor.imageFlavor
+            override fun getTransferData(flavor: DataFlavor) = error("Only query formats during key dispatch")
+        }, null)
+        assertTrue(skip())
+        assertFalse(skip(KeyEvent.VK_C))
+        assertFalse(skip(modifiers = InputEvent.CTRL_DOWN_MASK or InputEvent.SHIFT_DOWN_MASK))
+        assertFalse(skip(modifiers = 0))
+        input.isEditable = false
+        assertFalse(skip())
+        assertFalse(ChatInput { throw IllegalStateException("busy") }.skipKeyEventDispatcher(
+            KeyEvent(input, KeyEvent.KEY_PRESSED, 0, InputEvent.CTRL_DOWN_MASK, KeyEvent.VK_V, KeyEvent.CHAR_UNDEFINED)
+        ))
+    }
+
+    @Test fun pastePicturesAndTextIntoDraft() {
+        val locale = I18n.localeProvider
+        val source = object : Transferable {
+            override fun getTransferDataFlavors() = arrayOf(DataFlavor.imageFlavor)
+            override fun isDataFlavorSupported(flavor: DataFlavor) = flavor == DataFlavor.imageFlavor
+            override fun getTransferData(flavor: DataFlavor): BufferedImage {
+                check(!SwingUtilities.isEventDispatchThread())
+                return BufferedImage(10, 4, BufferedImage.TYPE_INT_ARGB)
+            }
+        }
+        lateinit var panel: CodexChatPanel
+        lateinit var input: JTextArea
+        val attempts = mutableListOf<Pair<String, Int>>()
+        var accept = false
+        fun paste(data: Transferable) {
+            val support = TransferHandler.TransferSupport(input, data)
+            assertTrue(input.transferHandler.canImport(support))
+            assertTrue(input.transferHandler.importData(support))
+        }
+        fun send() = all(panel).filterIsInstance<JButton>().first { it.text == CcBundle.message("chat.panel.send") }
+        fun removeButtons() = all(panel).filterIsInstance<JButton>().filter { it.toolTipText == CcBundle.message("chat.image.remove") }
+        try {
+            SwingUtilities.invokeAndWait {
+                panel = CodexChatPanel({ text, pictures ->
+                    attempts.add(text to pictures.size)
+                    accept
+                }, {}, { _, _ -> }, { _, _ -> }, {}, {})
+                panel.render(ChatState(phase = ChatPhase.READY))
+                input = panel.preferredFocus as JTextArea
+                assertTrue(input is KeyboardAwareFocusOwner)
+                input.text = "before"
+                input.selectAll()
+                paste(StringSelection("caption"))
+                assertEquals("caption", input.text)
+                paste(source)
+                paste(source)
+                assertFalse(send().isEnabled)
+                assertTrue(attempts.isEmpty())
+            }
+            var ready = false
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (!ready && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+                SwingUtilities.invokeAndWait { ready = send().isEnabled }
+            }
+            SwingUtilities.invokeAndWait {
+                assertTrue(ready)
+                send().doClick(0)
+                assertEquals(listOf("caption" to 2), attempts)
+                assertEquals("caption", input.text)
+                removeButtons().first().doClick(0)
+                input.text = ""
+                assertTrue(send().isEnabled)
+                accept = true
+                input.actionMap.get("send").actionPerformed(ActionEvent(input, 1, "send"))
+                assertEquals("" to 1, attempts.last())
+                assertTrue(removeButtons().isEmpty())
+                assertFalse(send().isEnabled)
+                val refused = ChatState(phase = ChatPhase.READY, error = "Adapter refused the prompt", imagePromptRejected = true)
+                panel.render(refused)
+                assertEquals(1, removeButtons().size)
+                input.text = "try again"
+                send().doClick(0)
+                panel.render(ChatState(phase = ChatPhase.RUNNING))
+                input.text = "next draft"
+                panel.render(refused)
+                assertEquals("next draft", input.text)
+                assertTrue(removeButtons().isEmpty())
+                val restore = all(panel).filterIsInstance<JButton>().first { it.text == CcBundle.message("chat.image.restore") }
+                assertFalse(restore.isEnabled)
+                input.text = ""
+                panel.render(refused)
+                assertTrue(removeButtons().isEmpty())
+                restore.doClick(0)
+                assertEquals("try again", input.text)
+                assertEquals(1, removeButtons().size)
+                assertTrue(send().isEnabled)
+                send().doClick(0)
+                panel.render(ChatState(phase = ChatPhase.READY, error = "max_tokens"))
+                assertTrue(removeButtons().isEmpty())
+                assertEquals("", input.text)
+                assertFalse(send().isEnabled)
+            }
+        } finally {
+            SwingUtilities.invokeAndWait {
+                Disposer.dispose(panel)
+                I18n.localeProvider = locale
+            }
+        }
+    }
+
+    @Test fun busySessionOffersTranscriptAndRetry() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val actions = mutableListOf<String>()
+        val panel = CodexChatPanel(
+            { _, _ -> false }, {}, { _, _ -> }, { _, _ -> },
+            onRetry = { actions.add("retry") }, onTerminal = { actions.add("terminal") },
+            onTranscript = { actions.add("transcript") },
+        )
+        try {
+            fun button(key: String) = all(panel).filterIsInstance<JButton>().firstOrNull { it.text == CcBundle.message(key) }
+            val busy = ChatState(phase = ChatPhase.FAILED, error = "busy", sessionInUse = true)
+            panel.render(busy)
+            assertNull(button("chat.panel.terminal"))
+            button("cc.action.openTranscript")!!.doClick(0)
+            button("chat.panel.retry")!!.doClick(0)
+            assertEquals(listOf("transcript", "retry"), actions)
+            panel.render(busy.copy(error = "offline", sessionInUse = false))
+            assertNull(button("cc.action.openTranscript"))
+            button("chat.panel.terminal")!!.doClick(0)
+            assertEquals("terminal", actions.last())
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
+
+    @Test fun sendDraftAndPermission() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val sent = mutableListOf<String>()
+        val answers = mutableListOf<String?>()
+        var accept = false
+        val panel = CodexChatPanel(
+            { value, _ -> if (accept) sent.add(value) else false }, {}, { _, _ -> },
+            { _, option -> answers.add(option) }, {}, {},
+        )
+        try {
+            val text = panel.preferredFocus as JTextArea
+            val state = ChatState(listOf(ChatItem.Message(false, "Demo")), ChatPhase.READY)
+            fun send() = text.actionMap.get("send").actionPerformed(ActionEvent(text, 1, "send"))
+            panel.render(state)
+            text.text = "draft"
+            send()
+            assertEquals("draft", text.text)
+            panel.render(state)
+            accept = true
+            send()
+            assertEquals(listOf("draft"), sent)
+            assertTrue(text.text.isEmpty())
+            val approval = ChatPermission("id", "Edit?", "test", listOf(ChatOption("one", "Allow once")))
+            panel.render(state.copy(phase = ChatPhase.RUNNING, permission = approval))
+            text.text = "next turn"
+            send()
+            assertEquals("next turn", text.text)
+            assertTrue(answers.isEmpty())
+            val allow = all(panel).filterIsInstance<JButton>().first { it.text == "Allow once" }
+            allow.doClick(0)
+            allow.doClick(0)
+            assertEquals(listOf<String?>("one"), answers)
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
+
+    @Test fun remembersPerTabModeAcrossReopen() = SwingUtilities.invokeAndWait {
+        val project = ProjectManager.getInstance().defaultProject
+        val first = CodexIds.key("abcdef12-0000-4000-8000-000000000001")
+        val second = CodexIds.key("abcdef12-0000-4000-8000-000000000002")
+        val original = CcOpenTabs(project)
+        original.sessionOpened(first, chat = true)
+        original.sessionOpened(second)
+        val restored = CcOpenTabs(project)
+        restored.loadState(original.state)
+        assertTrue(restored.isChat(first))
+        assertFalse(restored.isChat(second))
+        restored.sessionOpened(first, chat = false)
+        assertFalse(restored.isChat(first))
+        assertEquals(listOf(first, second), restored.sessions())
+        // Старый workspace ничего не знал о графическом режиме.
+        val legacy = CcOpenTabs.S().also { it.sessions.add(first) }
+        restored.loadState(legacy)
+        assertFalse(restored.isChat(first))
+    }
+
+    @Test fun modelChangesAreExplicit() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val changes = mutableListOf<String>()
+        val panel = CodexChatPanel({ _, _ -> true }, {}, { id, value -> changes.add("$id=$value") }, { _, _ -> }, {}, {})
+        try {
+            val selector = ChatSelector("model", "a", listOf(ChatOption("a", "Alpha"), ChatOption("b", "Beta")))
+            val state = ChatState(phase = ChatPhase.READY, config = ChatConfig(model = selector))
+            panel.render(state)
+            panel.render(state.copy(items = listOf(ChatItem.Message(true, "Hi"))))
+            assertTrue(changes.isEmpty())
+            val select = all(panel).filterIsInstance<JComboBox<*>>().first { it.itemCount == 2 }
+            select.selectedIndex = 1
+            assertEquals(listOf("model=b"), changes)
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
+}

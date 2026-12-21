@@ -101,7 +101,8 @@ class TerminalLauncher(private val project: Project) : Disposable {
         if (changed) tabsChanged()
     }
 
-    fun hasOpenTab(sessionId: String): Boolean = tabs[sessionId]?.let(::isAlive) == true
+    fun hasOpenTab(sessionId: String): Boolean =
+        tabs[sessionId]?.let(::isAlive) == true || CodexChats.find(project, sessionId) != null
 
     internal fun mayHaveCodexTab(session: SessionSummary): Boolean =
         hasOpenTab(session.id) || pendingCodex.couldOwn(session, workDirFor(session))
@@ -111,11 +112,10 @@ class TerminalLauncher(private val project: Project) : Disposable {
      * Только для вкладок, открытых плагином. Вызывать на EDT.
      */
     fun shownSessionIds(): Set<String> {
-        if (tabs.isEmpty()) return emptySet()
         val fem = FileEditorManager.getInstance(project)
         val selectedFiles = fem.selectedFiles.toSet()
         val terminalVisible = ToolWindowManager.getInstance(project).getToolWindow(TERMINAL_TOOL_WINDOW_ID)?.isVisible == true
-        val result = HashSet<String>()
+        val result = selectedFiles.filterIsInstance<CodexChatFile>().mapNotNullTo(HashSet()) { it.sessionId }
         for ((id, tab) in tabs) {
             if (!isAlive(tab)) continue
             val file = editorFiles[id]
@@ -149,9 +149,16 @@ class TerminalLauncher(private val project: Project) : Disposable {
      * [skip] (восстановление, см. [CcRestore]) проверяется на EDT непосредственно перед созданием вкладки:
      * true — вкладку не создаём.
      */
-    fun resume(s: SessionSummary, alias: String?, skip: (() -> Boolean)? = null) {
+    fun resume(
+        s: SessionSummary, alias: String?, skip: (() -> Boolean)? = null, chat: Boolean = CcSettings.get().codexChat,
+    ) {
         if (focus(s.id)) return
-        if (s.isCodex || s.id.startsWith("codex-")) return launchCodex(s, alias, skip = skip)
+        if (s.isCodex || s.id.startsWith("codex-")) {
+            // До выполнения invokeLater сессию могли открыть в другом окне IDE.
+            val skipResume = { skip?.invoke() == true || focusInOtherProject(s.id) }
+            if (s.isCodex && chat) return CodexChats.get(project).open(s, alias, fork = false, skipResume)
+            return launchCodex(s, alias, skip = skipResume)
+        }
         val st = CcSettings.get()
         if (!st.claudeEnabled) return
         val cmd = Shell.claude(st.claudeCommand.orEmpty(), st.resumeArgs.orEmpty(), listOf("--resume", s.id))
@@ -159,7 +166,8 @@ class TerminalLauncher(private val project: Project) : Disposable {
     }
 
     /** Ответвить сессию: новая копия с новым ID, оригинал не меняется. */
-    fun fork(s: SessionSummary, alias: String?) {
+    fun fork(s: SessionSummary, alias: String?, chat: Boolean = CcSettings.get().codexChat) {
+        if (s.isCodex && chat) return CodexChats.get(project).open(s, alias, fork = true, skip = null)
         if (s.isCodex || s.id.startsWith("codex-")) return launchCodex(s, alias, fork = true)
         val st = CcSettings.get()
         if (!st.claudeEnabled) return
@@ -178,14 +186,18 @@ class TerminalLauncher(private val project: Project) : Disposable {
         launch(id, project.basePath, tabTitle(name?.takeIf { it.isNotBlank() } ?: CcBundle.message("terminal.newSession")), cmd)
     }
 
-    fun newCodexSession() = launchCodex(null, null)
+    fun newCodexSession(chat: Boolean = CcSettings.get().codexChat) {
+        if (chat) CodexChats.get(project).open(null, null, fork = false, skip = null)
+        else launchCodex(null, null)
+    }
 
     /** Для копирования используем ту же оболочку и тот же путь, что при запуске в IDE. */
     fun codexResumeCommand(s: SessionSummary): String = codexCommand(s, fork = false)
 
     private fun codexCommand(s: SessionSummary?, fork: Boolean): String {
-        val wsl = if (s == null) WslPaths.parse(project.basePath.orEmpty()) != null
-            else s.file?.let(CcData::pathsOfFile)?.isWsl == true
+        val file = s?.file
+        val wsl = if (file == null) WslPaths.parse(project.basePath.orEmpty()) != null
+            else CcData.pathsOfFile(file)?.isWsl == true
         val command = CcData.codexCommand(wsl)
         val terminal = codexTerminal(wsl, command)
         return when {
@@ -236,7 +248,24 @@ class TerminalLauncher(private val project: Project) : Disposable {
         }
     }
 
+    internal fun focusInOtherProject(sessionId: String): Boolean {
+        for (other in ProjectManager.getInstance().openProjects) {
+            if (other === project || other.isDisposed) continue
+            if (other.serviceIfCreated<TerminalLauncher>()?.focus(sessionId) == true) {
+                CcData.notify(project, "CC Sessions", CcBundle.message("chat.otherProject"))
+                return true
+            }
+        }
+        return false
+    }
+
     fun focus(sessionId: String): Boolean {
+        CodexChats.find(project, sessionId)?.let { file ->
+            ApplicationManager.getApplication().invokeLater({
+                if (CodexChats.find(project, sessionId) === file) file.focus()
+            }, project.disposed)
+            return true
+        }
         val tab = tabs[sessionId]?.takeIf(::isAlive) ?: return false
         ApplicationManager.getApplication().invokeLater {
             // Вкладка в редакторе — переключаемся на неё; если её вернули в окно Terminal, идём туда
@@ -261,6 +290,10 @@ class TerminalLauncher(private val project: Project) : Disposable {
      * Вызывается ровно один раз; если вкладка так и не завершилась — через [CLOSE_TIMEOUT_MS].
      */
     fun close(sessionId: String, afterClosed: () -> Unit = {}) {
+        CodexChats.find(project, sessionId)?.let { file ->
+            if (file.close()) afterClosed()
+            return
+        }
         val called = AtomicBoolean(false)
         val done = { if (called.compareAndSet(false, true)) afterClosed() }
         ApplicationManager.getApplication().invokeLater({

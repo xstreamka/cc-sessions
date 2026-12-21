@@ -28,6 +28,12 @@ class LiveStatusService : Disposable {
     private val polledOnce = HashSet<Path>()
     private val lock = Any()
     private val codex = CodexTransitions()
+    private val approvals = java.util.concurrent.ConcurrentHashMap<String, LiveState>()
+    private var displayedApprovals = emptyMap<String, LiveState>()
+
+    internal fun chatApproval(id: String, state: LiveState?) {
+        if (state == null) approvals.remove(id) else approvals[id] = state
+    }
     @Volatile private var states: Map<String, LiveState> = emptyMap()
     private var future: ScheduledFuture<*>? = null
     private var ticks = 0L
@@ -47,7 +53,7 @@ class LiveStatusService : Disposable {
 
     // Восстановление вкладок может начаться между окончанием индексации и ближайшим опросом.
     fun state(sessionId: String): LiveState? = if (CodexIds.isCodex(sessionId)) {
-        if (CcSettings.get().codexEnabled) CodexCatalog.state(sessionId) else null
+        if (CcSettings.get().codexEnabled) approvals[sessionId] ?: CodexCatalog.state(sessionId) else null
     } else states[sessionId]
     fun all(): Map<String, LiveState> = states
 
@@ -81,9 +87,13 @@ class LiveStatusService : Disposable {
                     }
                 }
                 if (settings.codexEnabled) {
-                    val current = CodexCatalog.states()
-                    t.addAll(codex.update(current, System.currentTimeMillis()))
-                    merged.putAll(current)
+                    val stored = CodexCatalog.states()
+                    val requests = approvals.toMap()
+                    if (requests != displayedApprovals) newTracker = true
+                    displayedApprovals = requests
+                    t.addAll(codex.update(stored, System.currentTimeMillis(), requests))
+                    merged.putAll(stored)
+                    merged.putAll(requests)
                 } else codex.clear()
                 if (merged.keys != states.keys) newTracker = true
                 states = merged
