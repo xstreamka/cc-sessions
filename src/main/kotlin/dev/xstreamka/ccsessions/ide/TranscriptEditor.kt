@@ -37,6 +37,8 @@ import com.intellij.ui.jcef.JBCefBrowserBase
 import com.intellij.ui.jcef.JBCefJSQuery
 import com.intellij.ui.scale.JBUIScale
 import com.intellij.util.ui.JBFont
+import dev.xstreamka.ccsessions.core.CodexIds
+import dev.xstreamka.ccsessions.core.CodexParser
 import dev.xstreamka.ccsessions.core.LiveStatus
 import dev.xstreamka.ccsessions.core.MarkdownExport
 import dev.xstreamka.ccsessions.core.SessionMeta
@@ -45,6 +47,7 @@ import dev.xstreamka.ccsessions.core.Transcript
 import dev.xstreamka.ccsessions.core.TranscriptHtml
 import dev.xstreamka.ccsessions.core.TranscriptParser
 import dev.xstreamka.ccsessions.core.jsonString
+import dev.xstreamka.ccsessions.core.transcriptTitle
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
@@ -53,6 +56,7 @@ import org.cef.network.CefRequest
 import java.awt.BorderLayout
 import java.beans.PropertyChangeListener
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
@@ -60,15 +64,38 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.JComponent
 import javax.swing.JPanel
 
+/** Для Codex сохраняем имя из session_index.jsonl и путь к rollout для действий на панели редактора. */
+internal fun parseTranscriptForView(
+    sessionId: String, lines: Sequence<String>, size: Long, source: SessionSummary?,
+): Transcript {
+    if (!CodexIds.isCodex(sessionId)) return TranscriptParser.parse(sessionId, lines, size)
+    require(source != null && source.id == sessionId)
+    return CodexParser.parse(sessionId, lines).copy(summary = source)
+}
+
 /** Виртуальный файл-«вкладка» транскрипта; один экземпляр на сессию, чтобы не открывать дубликаты. */
 class TranscriptVirtualFile(val sessionId: String, title: String) :
-    LightVirtualFile(tabName(title)) {
+    LightVirtualFile(tabName(sessionId, title)) {
+    @Volatile private var updatedName: String? = null
+
     init {
         isWritable = false
     }
 
+    // Вкладка доступна только для чтения. Меняем подпись, не переименовывая файл через VFS.
+    override fun getName(): String = updatedName ?: super.getName()
+
+    fun updateTitle(project: Project, title: String) {
+        val next = tabName(sessionId, title)
+        if (next == name) return
+        updatedName = next
+        FileEditorManager.getInstance(project).updateFilePresentation(this)
+    }
+
     companion object {
-        fun tabName(title: String) = "Claude: " + SessionSummary.oneLine(title, 40).replace('/', '∕')
+        fun tabName(sessionId: String, title: String) = CcBundle.message(
+            "transcript.tab.title", SessionSummary(sessionId).providerName, SessionSummary.oneLine(title, 40).replace('/', '∕'),
+        )
     }
 }
 
@@ -85,13 +112,25 @@ class TranscriptEditorProvider : FileEditorProvider, DumbAware {
     companion object {
         private val files = ConcurrentHashMap<String, TranscriptVirtualFile>()
 
+        /** Только снимки в памяти. Вкладка может остаться открытой после отключения показа всех проектов. */
+        internal fun indexedSummary(project: Project, sessionId: String): SessionSummary? =
+            SessionsService.get(project).find(sessionId) ?: if (CodexIds.isCodex(sessionId)) CcData.codexSummary(sessionId) else null
+
         fun open(project: Project, sessionId: String) {
-            val svc = SessionsService.get(project)
-            val s = svc.find(sessionId)
-            val title = svc.meta[sessionId]?.alias ?: s?.title ?: sessionId.take(8)
+            if (!CcSettings.enabled(sessionId)) return
+            val s = indexedSummary(project, sessionId)
+            val alias = SessionsService.get(project).meta[sessionId]?.alias
+            val title = s?.transcriptTitle(alias) ?: alias ?: CodexIds.native(sessionId).take(8)
             val file = files.compute(sessionId) { _, old -> if (old != null && old.isValid) old else TranscriptVirtualFile(sessionId, title) }!!
+            if (CodexIds.isCodex(sessionId)) file.updateTitle(project, title)
             OpenFileDescriptor(project, file).navigate(true)
         }
+
+        /** Для Codex разрешён только файл из индекса. Пути из live-событий и имя файла Claude здесь не подходят. */
+        internal fun codexSource(project: Project, sessionId: String): SessionSummary? =
+            indexedSummary(project, sessionId)?.takeIf { s ->
+                s.file?.let { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) && Files.isReadable(it) } == true
+            }
 
         /**
          * Файл транскрипта сессии [sessionId]: из индекса проекта, по live-статусу или в каталогах всех проектов
@@ -99,6 +138,7 @@ class TranscriptEditorProvider : FileEditorProvider, DumbAware {
          * из workspace проекта — разделители путей и ведущую точку в нём не допускаем.
          */
         fun transcriptFile(project: Project, sessionId: String): Path? {
+            if (CodexIds.isCodex(sessionId)) return codexSource(project, sessionId)?.file
             if (sessionId.isBlank() || sessionId.any { it == '/' || it == '\\' } || sessionId.startsWith(".")) return null
             SessionsService.get(project).find(sessionId)?.file?.takeIf(Files::isRegularFile)?.let { return it }
             LiveStatusService.get().state(sessionId)?.transcriptPath
@@ -132,16 +172,18 @@ class TranscriptEditor(
 ) : UserDataHolderBase(), FileEditor {
 
     private val sessionId = file.sessionId
+    private val isCodex = CodexIds.isCodex(sessionId)
     private val renderer = TranscriptHtml()
     private val root = object : JPanel(BorderLayout()), UiDataProvider {
         override fun uiDataSnapshot(sink: DataSink) {
             val svc = SessionsService.get(project)
-            val s = lastTranscript?.summary ?: svc.find(sessionId) ?: return
+            if (!CcSettings.enabled(sessionId)) return
+            val s = lastTranscript?.summary ?: TranscriptEditorProvider.indexedSummary(project, sessionId) ?: return
             sink[SessionRow.KEY] = SessionRow(s, svc.meta[sessionId] ?: SessionMeta(), LiveStatusService.get().state(sessionId))
         }
     }
     private val browser: JBCefBrowser? = if (JBCefApp.isSupported()) JBCefBrowser() else null
-    private val query: JBCefJSQuery? = browser?.let { JBCefJSQuery.create(it as JBCefBrowserBase) }
+    private val query: JBCefJSQuery? = if (isCodex) null else browser?.let { JBCefJSQuery.create(it as JBCefBrowserBase) }
     private val fallback = JBTextArea().apply { isEditable = false; lineWrap = true; wrapStyleWord = true }
     private val loading = AtomicBoolean(false)
     private val pending = AtomicBoolean(false)
@@ -164,15 +206,17 @@ class TranscriptEditor(
         toolbar.targetComponent = root
         root.add(toolbar.component, BorderLayout.NORTH)
 
-        if (browser != null && query != null) {
+        if (browser != null) {
             Disposer.register(this, browser)
-            Disposer.register(this, query)
-            query.addHandler { payload: String -> openFileFromJs(payload); null }
-            browser.jbCefClient.addLoadHandler(object : CefLoadHandlerAdapter() {
-                override fun onLoadEnd(b: CefBrowser, frame: CefFrame, httpStatusCode: Int) {
-                    if (frame.isMain) b.executeJavaScript(bridgeJs(), b.url, 0)
-                }
-            }, browser.cefBrowser)
+            if (query != null) {
+                Disposer.register(this, query)
+                query.addHandler { payload: String -> openFileFromJs(payload); null }
+                browser.jbCefClient.addLoadHandler(object : CefLoadHandlerAdapter() {
+                    override fun onLoadEnd(b: CefBrowser, frame: CefFrame, httpStatusCode: Int) {
+                        if (frame.isMain) b.executeJavaScript(bridgeJs(), b.url, 0)
+                    }
+                }, browser.cefBrowser)
+            }
             browser.jbCefClient.addRequestHandler(object : CefRequestHandlerAdapter() {
                 override fun onBeforeBrowse(b: CefBrowser, frame: CefFrame, request: CefRequest, userGesture: Boolean, isRedirect: Boolean): Boolean {
                     val url = request.url ?: return false
@@ -194,10 +238,23 @@ class TranscriptEditor(
                 if (summary.id == sessionId) reload(full = false)
             }
 
-            override fun metaChanged() = updateHeader()
+            override fun metaChanged() {
+                if (isCodex) {
+                    updateTabTitle()
+                    if (browser == null) reload(full = true)
+                }
+                updateHeader()
+            }
         })
         ApplicationManager.getApplication().messageBus.connect(this).apply {
-            subscribe(LiveStatusListener.TOPIC, LiveStatusListener { states, _ -> if (states.containsKey(sessionId)) updateHeader() })
+            subscribe(LiveStatusListener.TOPIC, LiveStatusListener { states, _ ->
+                // Сессия другого проекта не попадает в sessionUpdated текущего проекта.
+                if (isCodex && CcSettings.enabled(sessionId)) {
+                    val current = TranscriptEditorProvider.indexedSummary(project, sessionId)
+                    if (current != null && current != lastTranscript?.summary) reload(full = false)
+                }
+                if (states.containsKey(sessionId) || isCodex) updateHeader()
+            })
             subscribe(LafManagerListener.TOPIC, LafManagerListener { reload(full = true) })
             subscribe(CcLanguageListener.TOPIC, CcLanguageListener { reload(full = true) })
         }
@@ -205,6 +262,7 @@ class TranscriptEditor(
     }
 
     private fun reload(full: Boolean) {
+        if (project.isDisposed || !CcSettings.enabled(sessionId)) return
         if (!loading.compareAndSet(false, true)) {
             if (full) pendingFull.set(true)
             pending.set(true) // догоним после текущей загрузки
@@ -212,12 +270,18 @@ class TranscriptEditor(
         }
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
-                val path = TranscriptEditorProvider.transcriptFile(project, sessionId) ?: return@executeOnPooledThread
+                val source = if (isCodex) {
+                    TranscriptEditorProvider.codexSource(project, sessionId) ?: return@executeOnPooledThread
+                } else null
+                val path = source?.file ?: TranscriptEditorProvider.transcriptFile(project, sessionId) ?: return@executeOnPooledThread
                 val size = Files.size(path)
-                if (!full && size == lastSize) return@executeOnPooledThread
+                if (!full && size == lastSize && (source == null || source == lastTranscript?.summary)) return@executeOnPooledThread
+                val reader = if (isCodex) Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).bufferedReader()
+                    else Files.newBufferedReader(path)
+                val t = reader.useLines { parseTranscriptForView(sessionId, it, size, source) }
                 lastSize = size
-                val t = Files.newBufferedReader(path).useLines { TranscriptParser.parse(sessionId, it, size) }
                 lastTranscript = t
+                if (isCodex) ApplicationManager.getApplication().invokeLater({ updateTabTitle() }, project.disposed)
                 val opts = options()
                 if (browser == null) {
                     val md = MarkdownExport.export(t, meta().alias)
@@ -225,8 +289,8 @@ class TranscriptEditor(
                     return@executeOnPooledThread
                 }
                 if (full || !loaded) {
-                    val html = renderer.document(t, opts)
-                        .replace("</head>", "<script>${bridgeJs()}</script></head>")
+                    val document = renderer.document(t, opts)
+                    val html = if (query == null) document else document.replace("</head>", "<script>${bridgeJs()}</script></head>")
                     ApplicationManager.getApplication().invokeLater {
                         if (!browser.isDisposed) browser.loadHTML(html)
                         loaded = true
@@ -242,6 +306,11 @@ class TranscriptEditor(
                 if (pending.getAndSet(false) && !project.isDisposed) reload(full = pendingFull.getAndSet(false))
             }
         }
+    }
+
+    private fun updateTabTitle() {
+        val s = lastTranscript?.summary ?: return
+        file.updateTitle(project, s.transcriptTitle(meta().alias))
     }
 
     private fun updateHeader() {

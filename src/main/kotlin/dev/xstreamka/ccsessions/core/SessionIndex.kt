@@ -1,7 +1,9 @@
 package dev.xstreamka.ccsessions.core
 
 import com.google.gson.JsonObject
-import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -31,24 +33,30 @@ data class SessionSummary(
     val sizeBytes: Long = 0,
     val forkedFrom: String? = null,
 ) {
+    val isCodex: Boolean get() = CodexIds.isCodex(id)
+    val nativeId: String get() = CodexIds.native(id)
+    val providerName: String get() = if (isCodex) "Codex" else "Claude"
+
     /** Air архивирует сессию, дописывая в транскрипт custom-title с префиксом «[archived] ». */
-    val archivedInAir: Boolean get() = customTitle?.startsWith(AIR_ARCHIVED_PREFIX) == true
+    val archivedInAir: Boolean get() = !isCodex && customTitle?.startsWith(AIR_ARCHIVED_PREFIX) == true
+
+    private val displayName get() = if (isCodex) customTitle else customTitle?.removePrefix(AIR_ARCHIVED_PREFIX)
 
     /** Название для записи в транскрипт (архив Air): без префикса архива и без обрезки, первый промпт — одной строкой. */
     val baseTitle: String
-        get() = listOf(customTitle?.removePrefix(AIR_ARCHIVED_PREFIX), aiTitle, summaryTitle)
+        get() = listOf(displayName, aiTitle, summaryTitle)
             .firstOrNull { !it.isNullOrBlank() }
             ?: firstPrompt?.takeIf { it.isNotBlank() }?.let { oneLine(it, 120) }
             ?: emptyTitle()
 
     /** Заголовок по приоритету: имя /rename (без префикса архива Air) → AI-заголовок → summary → первый промпт. */
     val title: String
-        get() = listOf(customTitle?.removePrefix(AIR_ARCHIVED_PREFIX), aiTitle, summaryTitle, firstPrompt)
+        get() = listOf(displayName, aiTitle, summaryTitle, firstPrompt)
             .firstOrNull { !it.isNullOrBlank() }
             ?.let { oneLine(it, 120) }
             ?: emptyTitle()
 
-    private fun emptyTitle() = I18n.msg("session.empty", id.take(8))
+    private fun emptyTitle() = I18n.msg("session.empty", nativeId.take(8))
 
     val isEmpty: Boolean get() = prompts == 0 && assistantMessages == 0
     val isSdk: Boolean get() = entrypoint?.startsWith("sdk") == true
@@ -218,28 +226,32 @@ class SessionIndex {
     companion object {
         fun isMainTranscript(p: Path): Boolean {
             val n = p.fileName.toString()
-            return n.endsWith(".jsonl") && !n.startsWith("agent-") && Files.isRegularFile(p)
+            return n.endsWith(".jsonl") && !CodexIds.isCodex(n.removeSuffix(".jsonl")) && !n.startsWith("agent-") && Files.isRegularFile(p)
         }
 
         /**
          * Читает полные строки начиная с [offset]; незавершённую последнюю строку
          * (файл дописывается прямо сейчас) оставляет на следующий раз. Возвращает новый offset.
          */
-        fun readLinesFrom(file: Path, offset: Long, onObject: (JsonObject) -> Unit): Long =
-            readRawLinesFrom(file, offset) { line -> parseObject(line)?.let(onObject) }
+        fun readLinesFrom(file: Path, offset: Long, noFollow: Boolean = false, onObject: (JsonObject) -> Unit): Long =
+            readRawLinesFrom(file, offset, noFollow) { line -> parseObject(line)?.let(onObject) }
 
         /** То же, что [readLinesFrom], но отдаёт сырые строки. Читает кусками по 1 МБ. */
-        fun readRawLinesFrom(file: Path, offset: Long, onLine: (String) -> Unit): Long {
-            RandomAccessFile(file.toFile(), "r").use { raf ->
-                val len = raf.length()
+        fun readRawLinesFrom(
+            file: Path, offset: Long, noFollow: Boolean = false, stop: () -> Boolean = { false }, onLine: (String) -> Unit,
+        ): Long {
+            val channel = if (noFollow) Files.newByteChannel(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+                else Files.newByteChannel(file, StandardOpenOption.READ)
+            channel.use { input ->
+                val len = input.size()
                 if (offset >= len) return offset
-                raf.seek(offset)
-                val chunk = ByteArray(1 shl 20)
+                input.position(offset)
+                val chunk = ByteArray(minOf(1L shl 20, len - offset).toInt())
                 val pending = java.io.ByteArrayOutputStream()
                 var pos = offset
                 var consumedTo = offset
                 while (pos < len) {
-                    val n = raf.read(chunk, 0, minOf(chunk.size.toLong(), len - pos).toInt())
+                    val n = input.read(ByteBuffer.wrap(chunk, 0, minOf(chunk.size.toLong(), len - pos).toInt()))
                     if (n <= 0) break
                     var start = 0
                     for (i in 0 until n) {
@@ -249,6 +261,7 @@ class SessionIndex {
                             pending.reset()
                             start = i + 1
                             consumedTo = pos + i + 1
+                            if (stop()) return consumedTo
                         }
                     }
                     pending.write(chunk, start, n - start)

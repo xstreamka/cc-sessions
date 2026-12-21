@@ -33,7 +33,9 @@ import com.intellij.ui.content.ContentManagerEvent
 import com.intellij.ui.content.ContentManagerListener
 import com.intellij.util.Alarm
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.util.messages.Topic
 import com.intellij.util.ui.JBUI
+import dev.xstreamka.ccsessions.core.CodexSearch
 import dev.xstreamka.ccsessions.core.DayGroup
 import dev.xstreamka.ccsessions.core.LiveState
 import dev.xstreamka.ccsessions.core.LiveTransition
@@ -42,23 +44,39 @@ import dev.xstreamka.ccsessions.core.SessionIndex
 import dev.xstreamka.ccsessions.core.SessionMeta
 import dev.xstreamka.ccsessions.core.SessionSummary
 import java.awt.BorderLayout
+import java.awt.GridLayout
 import java.awt.Point
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.nio.file.Path
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import javax.swing.ButtonGroup
 import javax.swing.JPanel
+import javax.swing.JToggleButton
 import javax.swing.KeyStroke
 import javax.swing.ListSelectionModel
 import javax.swing.SwingUtilities
 import javax.swing.event.DocumentEvent
 import javax.swing.event.ListDataEvent
 import javax.swing.event.ListDataListener
+
+/** Общий фильтр определяет и список, и провайдера новой сессии во всех окнах IDE. */
+internal fun interface ProviderFilterListener {
+    fun providerFilterChanged()
+
+    companion object {
+        @JvmField
+        val TOPIC: Topic<ProviderFilterListener> = Topic.create("CC Sessions provider filter", ProviderFilterListener::class.java)
+    }
+}
 
 class SessionsPanel(
     private val project: Project,
@@ -72,9 +90,11 @@ class SessionsPanel(
         { CcSettings.get().showAllProjects }, { list.hoverIndex }, { list.hoverOnButton }, { list.hoverRow }, { shownTabs },
     )
     private val search = SearchTextField(false)
+    private val providerBar = JPanel(GridLayout(1, 0, JBUI.scale(2), 0))
+    private val providerButtons: Map<String, JToggleButton>
+    private var emptyMessage: String? = null
     private val alarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
-    @Volatile private var contentMatches: Set<String> = emptySet()
-    private var contentQuery = ""
+    @Volatile private var contentSearch: ContentSearch? = null
     private var live: Map<String, LiveState> = LiveStatusService.get().all()
     /** Сессии, чьи вкладки сейчас на виду (см. [TerminalLauncher.shownSessionIds]): их строки подсвечиваются. */
     private var shownTabs: Set<String> = emptySet()
@@ -94,21 +114,35 @@ class SessionsPanel(
     init {
         list.cellRenderer = renderer
         list.selectionMode = ListSelectionModel.SINGLE_SELECTION
-        list.emptyText.text = CcBundle.message("panel.empty")
-        list.emptyText.appendSecondaryText(CcBundle.message("panel.empty.newSession"), SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES) {
-            SessionActions.startNew(project)
-        }
 
         search.textEditor.emptyText.text = CcBundle.message("panel.search.placeholder")
         search.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
                 alarm.cancelAllRequests()
-                alarm.addRequest({ onQueryChanged() }, 200)
+                alarm.addRequest({ rebuild() }, 200)
             }
         })
 
+        val group = ButtonGroup()
+        providerBar.border = JBUI.Borders.emptyTop(4)
+        providerButtons = mapOf("all" to null, "claude" to CcIcons.Claude, "codex" to CcIcons.Codex).mapValues { (id, icon) ->
+            JToggleButton(CcBundle.message("panel.provider.$id"), icon).apply {
+                margin = JBUI.insets(2, 4)
+                iconTextGap = JBUI.scale(4)
+                addActionListener {
+                    val settings = CcSettings.get()
+                    if (settings.providerFilter == id) return@addActionListener
+                    settings.providerFilter = id
+                    ApplicationManager.getApplication().messageBus.syncPublisher(ProviderFilterListener.TOPIC).providerFilterChanged()
+                }
+                group.add(this)
+                providerBar.add(this)
+            }
+        }
+
         val top = JPanel(BorderLayout())
         top.add(search, BorderLayout.CENTER)
+        top.add(providerBar, BorderLayout.SOUTH)
         top.border = JBUI.Borders.empty(4, 6)
         body.add(top, BorderLayout.NORTH)
         val scroll = ScrollPaneFactory.createScrollPane(list, true)
@@ -185,11 +219,12 @@ class SessionsPanel(
             override fun sessionsChanged(sessions: List<SessionSummary>) = rebuild()
             override fun metaChanged() = rebuild()
         })
-        ApplicationManager.getApplication().messageBus.connect(this)
-            .subscribe(LiveStatusListener.TOPIC, LiveStatusListener { states: Map<String, LiveState>, _: List<LiveTransition> ->
-                live = states
-                rebuild()
-            })
+        val appConn = ApplicationManager.getApplication().messageBus.connect(this)
+        appConn.subscribe(ProviderFilterListener.TOPIC, ProviderFilterListener { rebuild() })
+        appConn.subscribe(LiveStatusListener.TOPIC, LiveStatusListener { states: Map<String, LiveState>, _: List<LiveTransition> ->
+            live = states
+            rebuild()
+        })
         // Переключение вкладок сессий: в редакторе, в окне Terminal (вкладки внутри него — см. updateShownTabs), его показ/скрытие
         conn.subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
             override fun selectionChanged(event: FileEditorManagerEvent) = scheduleShownTabsUpdate()
@@ -231,46 +266,90 @@ class SessionsPanel(
 
     private fun query() = search.text.trim()
 
-    private fun onQueryChanged() {
-        val q = query()
-        rebuild()
+    private data class SearchFile(val path: Path, val sizeBytes: Long, val updatedAt: Instant?, val isCodex: Boolean)
+
+    private class ContentSearch(val query: String, val files: Map<String, SearchFile>) {
+        // Результаты поступают из фонового потока. Отсутствие ключа означает, что файл ещё не проверен.
+        val results = ConcurrentHashMap<String, Boolean>()
+        fun matches(): Set<String> = results.filterValues { it }.keys
+    }
+
+    /** При смене источника запрос может остаться прежним, а набор доступных файлов — измениться. */
+    private fun contentMatches(q: String, rows: List<SessionRow>): Set<String> {
         if (q.length < 3 || q.startsWith("#")) {
-            contentQuery = ""
-            contentMatches = emptySet()
-            return
+            contentSearch = null
+            return emptySet()
         }
-        if (q == contentQuery) return
-        contentQuery = q
-        val files = service.sessions.mapNotNull { s -> s.file?.let { s.id to it } }
+        val files = buildMap {
+            for (row in rows) {
+                val s = row.summary
+                val path = s.file ?: continue
+                put(s.id, SearchFile(path, s.sizeBytes, s.updatedAt, s.isCodex))
+            }
+        }
+        val current = contentSearch?.takeIf { it.query == q }
+        if (current != null && current.files == files) return current.matches()
+        val request = ContentSearch(q, files)
+        contentSearch = request
+        // Сохраняем и совпадения, и промахи для неизменившихся файлов, даже если прошлый обход ещё шёл.
+        if (current != null) {
+            for ((id, file) in files) {
+                if (current.files[id] == file) current.results[id]?.let { request.results[id] = it }
+            }
+        }
+        if (request.results.size == files.size) return request.matches()
         AppExecutorUtil.getAppExecutorService().execute {
-            val hits = files.filter { (_, f) -> SessionIndex.fileContains(f, q) }.map { it.first }.toSet()
+            for ((id, file) in files) {
+                if (contentSearch !== request) return@execute
+                if (request.results.containsKey(id)) continue
+                request.results[id] = if (file.isCodex) CodexSearch.fileContains(file.path, id, q)
+                else SessionIndex.fileContains(file.path, q)
+            }
             ApplicationManager.getApplication().invokeLater({
-                if (query() == q) {
-                    contentMatches = hits
-                    rebuild()
-                }
-            }, { project.isDisposed })
+                if (contentSearch === request) rebuild()
+            }, { project.isDisposed || disposed })
+        }
+        return request.matches()
+    }
+
+    private fun updateEmptyText(message: String) {
+        if (message == emptyMessage) return
+        emptyMessage = message
+        list.emptyText.text = message
+        list.emptyText.appendSecondaryText(CcBundle.message("panel.empty.newSession"), SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES) {
+            SessionActions.startNew(project)
         }
     }
 
     fun rebuild() {
         val st = CcSettings.get()
+        // Скрытый переключатель не ограничивает единственный источник. Сохранённый выбор при этом не теряем.
+        val both = st.claudeEnabled && st.codexEnabled
+        providerBar.isVisible = both
+        val filter = st.providerFilter?.takeIf { both && it in providerButtons } ?: "all"
+        providerButtons.getValue(filter).isSelected = true
+        val showClaude = st.claudeEnabled && filter != "codex"
+        val showCodex = st.codexEnabled && filter != "claude"
+
         val q = query().lowercase()
+        val filtered = filter != "all" || q.isNotEmpty() || st.favoritesOnly
+        updateEmptyText(CcBundle.message(if (filtered) "panel.empty.sessions" else "panel.empty"))
         val meta = service.meta
         val launcher = TerminalLauncher.get(project)
-        val rows = service.sessions.asSequence()
+        val candidates = service.sessions.asSequence()
+            .filter { if (it.isCodex) showCodex else showClaude }
             .filter { !(st.hideSdkSessions && it.isSdk) }
             .map { s -> SessionRow(s, meta[s.id] ?: SessionMeta(), live[s.id], ownTab = launcher.hasOpenTab(s.id)) }
             .filter { !st.favoritesOnly || it.meta.favorite }
-            .mapNotNull { r ->
-                when {
-                    q.isEmpty() -> r
-                    metaMatches(r, q) -> r
-                    q.length >= 3 && !q.startsWith("#") && r.id in contentMatches -> r.copy(contentMatch = true)
-                    else -> null
-                }
-            }
             .toList()
+        val matches = contentMatches(q, candidates)
+        val rows = if (q.isEmpty()) candidates else candidates.mapNotNull { r ->
+            when {
+                metaMatches(r, q) -> r
+                r.id in matches -> r.copy(contentMatch = true)
+                else -> null
+            }
+        }
 
         val items: List<SessionListItem> = if (!st.groupByDay) {
             rows.sortedWith(compareByDescending<SessionRow> { it.meta.favorite }.thenByDescending { it.summary.updatedAt })
@@ -293,7 +372,7 @@ class SessionsPanel(
             model.replaceAll(items)
             if (selected != null) {
                 val idx = items.indexOfFirst { sameItem(it, selected) }
-                if (idx >= 0) list.selectedIndex = idx
+                if (idx >= 0) list.selectedIndex = idx else list.clearSelection()
             }
         } else {
             list.repaint()
@@ -488,7 +567,7 @@ class SessionsPanel(
             return r.meta.tags.any { it.lowercase().startsWith(tag) }
         }
         val s = r.summary
-        return listOfNotNull(r.meta.alias, s.title, s.firstPrompt, s.lastPrompt, s.gitBranch, s.id, r.meta.note, s.cwd)
+        return listOfNotNull(r.meta.alias, s.title, s.firstPrompt, s.lastPrompt, s.gitBranch, s.nativeId, r.meta.note, s.cwd)
             .any { it.lowercase().contains(q) } || r.meta.tags.any { it.lowercase().contains(q) }
     }
 
@@ -499,5 +578,6 @@ class SessionsPanel(
 
     override fun dispose() {
         disposed = true
+        contentSearch = null
     }
 }

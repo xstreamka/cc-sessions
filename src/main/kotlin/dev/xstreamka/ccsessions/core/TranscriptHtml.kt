@@ -7,6 +7,8 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+internal fun SessionSummary.transcriptTitle(alias: String?) = alias?.takeIf { it.isNotBlank() } ?: title
+
 /**
  * Рендер транскрипта в HTML для просмотрщика (JCEF).
  * Стили и скрипт передаются снаружи (ресурсы плагина), чтобы ядро оставалось без зависимостей.
@@ -39,17 +41,17 @@ class TranscriptHtml(
             .append(";--size:").append(o.fontSize).append("px}</style>")
         append("<style>").append(o.css).append("</style></head>")
         append("<body class=\"").append(if (o.dark) "dark" else "light").append("\">")
-        append(toolbar())
+        append(toolbar(t.summary.isCodex))
         append("<header id=\"hdr\">").append(header(t.summary, o)).append("</header>")
         append("<main id=\"items\">").append(items(t)).append("</main>")
         append("<div id=\"empty-search\" hidden>").append(esc(msg("transcript.search.empty"))).append("</div>")
         append("<script>").append(o.js).append("</script></body></html>")
     }
 
-    private fun toolbar() = """
+    private fun toolbar(isCodex: Boolean) = """
         <nav id="bar">
           <input id="q" type="search" placeholder="${esc(msg("transcript.search.placeholder"))}" autocomplete="off">
-          <label><input type="checkbox" id="f-thinking" checked> ${esc(msg("transcript.filter.thinking"))}</label>
+          ${if (isCodex) """<input type="checkbox" id="f-thinking" checked hidden>""" else """<label><input type="checkbox" id="f-thinking" checked> ${esc(msg("transcript.filter.thinking"))}</label>"""}
           <label><input type="checkbox" id="f-tools" checked> ${esc(msg("transcript.filter.tools"))}</label>
           <label><input type="checkbox" id="f-only-prompts"> ${esc(msg("transcript.filter.onlyPrompts"))}</label>
           <span class="sp"></span>
@@ -61,7 +63,7 @@ class TranscriptHtml(
     """.trimIndent()
 
     fun header(s: SessionSummary, o: Options): String = buildString {
-        val title = o.alias?.takeIf { it.isNotBlank() } ?: s.title
+        val title = s.transcriptTitle(o.alias)
         append("<h1>").append(esc(title)).append("</h1>")
         append("<div class=\"meta\">")
         fun chip(label: String, value: String?, cls: String = "") {
@@ -69,9 +71,10 @@ class TranscriptHtml(
             append("<span class=\"chip $cls\"><i>").append(esc(label)).append("</i>").append(esc(value)).append("</span>")
         }
         val fullFmt = fullFmt()
+        if (s.isCodex) chip(msg("transcript.chip.provider"), s.providerName)
         o.live?.let { chip(msg("transcript.chip.live"), it, "live") }
         chip(msg("transcript.chip.branch"), s.gitBranch)
-        chip(msg("transcript.chip.model"), s.model?.removePrefix("claude-"))
+        chip(msg("transcript.chip.model"), if (s.isCodex) s.model else s.model?.removePrefix("claude-"))
         chip(msg("transcript.chip.prompts"), s.prompts.toString())
         chip(msg("transcript.chip.tools"), s.toolCalls.toString())
         if (s.lastContext > 0) chip(msg("transcript.chip.context"), fmtTokens(s.lastContext))
@@ -79,17 +82,24 @@ class TranscriptHtml(
         s.createdAt?.let { chip(msg("transcript.chip.started"), fullFmt.format(it.atZone(zone))) }
         s.updatedAt?.let { chip(msg("transcript.chip.activity"), fullFmt.format(it.atZone(zone))) }
         append("</div><div class=\"meta sub\">")
-        append("<span class=\"mono sel\">").append(esc(s.id)).append("</span>")
+        append("<span class=\"mono sel\">").append(esc(s.nativeId)).append("</span>")
         s.cwd?.let { append(" · <span class=\"mono\">").append(esc(it)).append("</span>") }
-        s.forkedFrom?.let { append(" · ").append(esc(msg("transcript.forkedFrom"))).append(" <span class=\"mono\">").append(esc(it.take(8))).append("</span>") }
+        s.forkedFrom?.let {
+            val parent = if (s.isCodex) CodexIds.native(it) else it
+            append(" · ").append(esc(msg("transcript.forkedFrom"))).append(" <span class=\"mono\">").append(esc(parent.take(8))).append("</span>")
+        }
         append("</div>")
     }
 
     fun items(t: Transcript): String = buildString {
         val dateFmt = dateFmt()
+        val isCodex = t.summary.isCodex
+        // Пути из сообщений Codex не передаём в обработчик открытия файлов IDE.
+        val linkFile: ((String) -> String?)? = if (isCodex) null else ::fileAttr
         var day: LocalDate? = null
         var n = 0
         for (item in t.items) {
+            if (isCodex && item is TItem.Thinking) continue
             val d = item.ts?.atZone(zone)?.toLocalDate()
             if (d != null && d != day) {
                 day = d
@@ -97,30 +107,30 @@ class TranscriptHtml(
             }
             n++
             when (item) {
-                is TItem.UserPrompt -> prompt(item, n)
+                is TItem.UserPrompt -> prompt(item, n, linkFile)
                 is TItem.SlashCommand -> append(row("cmd", n, item.ts, "<span class=\"slash\">${esc(item.command)}</span> ${esc(item.args)}"))
-                is TItem.AssistantText -> append(row("assistant", n, item.ts, Markdown.toHtml(item.text, ::fileAttr)))
+                is TItem.AssistantText -> append(row("assistant", n, item.ts, Markdown.toHtml(item.text, linkFile), t.summary.providerName))
                 is TItem.Thinking -> append(
                     "<details class=\"item thinking\" id=\"i$n\"><summary>${time(item.ts)}<span class=\"lbl\">${esc(msg("transcript.item.thinking"))}</span>" +
                         "<span class=\"preview\">${esc(SessionSummary.oneLine(item.text, 140))}</span></summary>" +
                         "<div class=\"body md\">${Markdown.toHtml(item.text, ::fileAttr)}</div></details>"
                 )
-                is TItem.ToolCall -> tool(item)
+                is TItem.ToolCall -> tool(item, isCodex)
                 is TItem.Note -> note(item, n)
             }
         }
         if (t.items.isEmpty()) append("<div class=\"empty\">").append(esc(msg("transcript.empty"))).append("</div>")
     }
 
-    private fun StringBuilder.prompt(p: TItem.UserPrompt, n: Int) {
+    private fun StringBuilder.prompt(p: TItem.UserPrompt, n: Int, linkFile: ((String) -> String?)?) {
         val img = if (p.images > 0) "<div class=\"img\">🖼 ${esc(msg("transcript.prompt.images", p.images))}</div>" else ""
         append("<section class=\"item user\" id=\"i$n\" data-kind=\"prompt\">")
         append("<div class=\"who\">${esc(msg("transcript.prompt.you"))} ${time(p.ts)}</div>")
-        append("<div class=\"body md\">").append(Markdown.toHtml(p.text, ::fileAttr)).append(img).append("</div></section>")
+        append("<div class=\"body md\">").append(Markdown.toHtml(p.text, linkFile)).append(img).append("</div></section>")
     }
 
-    private fun row(cls: String, n: Int, ts: Instant?, html: String) =
-        "<section class=\"item $cls\" id=\"i$n\"><div class=\"who\">${if (cls == "assistant") "Claude" else ""} ${time(ts)}</div><div class=\"body md\">$html</div></section>"
+    private fun row(cls: String, n: Int, ts: Instant?, html: String, author: String = "") =
+        "<section class=\"item $cls\" id=\"i$n\"><div class=\"who\">${esc(author)} ${time(ts)}</div><div class=\"body md\">$html</div></section>"
 
     private fun StringBuilder.note(nt: TItem.Note, n: Int) {
         val cls = nt.kind.name.lowercase()
@@ -134,18 +144,19 @@ class TranscriptHtml(
 
     // ---------------- инструменты ----------------
 
-    private fun StringBuilder.tool(c: TItem.ToolCall) {
+    private fun StringBuilder.tool(c: TItem.ToolCall, isCodex: Boolean) {
         val r = c.result
         val state = when {
             r == null -> "pending"
             r.isError -> "error"
             else -> "ok"
         }
-        val (title, body, open) = toolParts(c)
+        // Имя инструмента в rollout произвольное. Даже при совпадении с Read/Bash это другой формат.
+        val (title, body, open) = if (isCodex) genericTool(c, listOf("cmd", "command", "description", "query", "path")) else toolParts(c)
         append("<details class=\"item tool $state t-${cssName(c.name)}\" id=\"t-${esc(c.id)}\" data-kind=\"tool\"")
         if (open) append(" open")
         append("><summary>").append(time(c.ts))
-        append("<span class=\"tname\">").append(esc(prettyToolName(c.name))).append("</span>")
+        append("<span class=\"tname\">").append(esc(if (isCodex) c.name else prettyToolName(c.name))).append("</span>")
         append("<span class=\"tsum\">").append(title).append("</span>")
         if (state == "pending") append("<span class=\"badge run\">").append(esc(msg("transcript.tool.running"))).append("</span>")
         if (state == "error") append("<span class=\"badge err\">").append(esc(msg("transcript.tool.error"))).append("</span>")
@@ -218,12 +229,13 @@ class TranscriptHtml(
             "Skill" -> Parts(esc(i.str("skill") ?: i.str("command") ?: ""), output(r))
             "ExitPlanMode" -> Parts(esc(msg("transcript.tool.plan")), "<div class=\"md\">${Markdown.toHtml(i.str("plan").orEmpty(), ::fileAttr)}</div>" + output(r), open = true)
             "AskUserQuestion" -> Parts(esc(msg("transcript.tool.askUser")), "<pre class=\"json\">${esc(prettyGson.toJson(i))}</pre>" + output(r))
-            else -> {
-                val summary = listOf("description", "file_path", "path", "query", "url", "command", "name")
-                    .firstNotNullOfOrNull { i.str(it) }?.let { esc(SessionSummary.oneLine(it, 120)) }.orEmpty()
-                Parts(summary, "<pre class=\"json\">${esc(clip(prettyGson.toJson(i)))}</pre>" + output(r))
-            }
+            else -> genericTool(c, listOf("description", "file_path", "path", "query", "url", "command", "name"))
         }
+    }
+
+    private fun genericTool(c: TItem.ToolCall, fields: List<String>): Parts {
+        val summary = fields.firstNotNullOfOrNull { c.input.str(it) }?.let { esc(SessionSummary.oneLine(it, 120)) }.orEmpty()
+        return Parts(summary, "<pre class=\"json\">${esc(clip(prettyGson.toJson(c.input)))}</pre>" + output(c.result))
     }
 
     private fun output(r: ToolResult?): String {

@@ -11,6 +11,9 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import dev.xstreamka.ccsessions.core.SessionIndex
 import dev.xstreamka.ccsessions.core.SessionMeta
 import dev.xstreamka.ccsessions.core.SessionSummary
+import dev.xstreamka.ccsessions.core.WslPaths
+import java.time.Instant
+import java.util.concurrent.CancellationException
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ScheduledFuture
@@ -34,7 +37,9 @@ class SessionsService(private val project: Project) : Disposable {
         private set
     @Volatile var meta: Map<String, SessionMeta> = emptyMap()
         private set
-    private var lastSizes: Map<String, Long> = emptyMap()
+    private var lastSummaries: Map<String, SessionSummary> = emptyMap()
+    private var lastClaude = emptyList<SessionSummary>()
+    private var lastCodex = emptyList<SessionSummary>()
     private var lastMetaStamp = -1L
 
     init {
@@ -102,7 +107,21 @@ class SessionsService(private val project: Project) : Disposable {
             return
         }
         try {
-            val list = index.scan(projectDirs())
+            val settings = CcSettings.get()
+            lastClaude = if (!settings.claudeEnabled) emptyList() else scan("Claude", lastClaude) {
+                index.scan(projectDirs())
+            }
+            lastCodex = if (!settings.codexEnabled) emptyList() else scan("Codex", lastCodex) {
+                val base = project.basePath
+                if (settings.showAllProjects) CodexCatalog.sessions(CcData.allPaths(), null)
+                else if (base == null) emptyList()
+                else {
+                    val paths = CcData.pathsFor(project)
+                    if (!paths.isWsl && WslPaths.parse(base) != null) emptyList()
+                    else CodexCatalog.sessions(listOf(paths), base)
+                }
+            }
+            val list = (lastClaude + lastCodex).sortedByDescending { it.updatedAt ?: Instant.EPOCH }
             val metaFile = CcData.paths.metaFile
             val stamp = try { java.nio.file.Files.getLastModifiedTime(metaFile).toMillis() } catch (_: Exception) { 0L }
             val metaChanged = stamp != lastMetaStamp
@@ -110,10 +129,10 @@ class SessionsService(private val project: Project) : Disposable {
                 meta = CcData.meta.all()
                 lastMetaStamp = stamp
             }
-            val sizes = list.associate { it.id to it.sizeBytes }
-            val changedIds = sizes.filter { (id, size) -> lastSizes[id] != size }.keys
-            val listChanged = force || metaChanged || sizes.keys != lastSizes.keys || changedIds.isNotEmpty()
-            lastSizes = sizes
+            val summaries = list.associateBy { it.id }
+            val changedIds = summaries.filter { (id, summary) -> lastSummaries[id] != summary }.keys
+            val listChanged = force || metaChanged || summaries.keys != lastSummaries.keys || changedIds.isNotEmpty()
+            lastSummaries = summaries
             sessions = list
             if (!listChanged) return
             ApplicationManager.getApplication().invokeLater({
@@ -123,12 +142,24 @@ class SessionsService(private val project: Project) : Disposable {
                 list.filter { it.id in changedIds }.forEach { pub.sessionUpdated(it) }
             }, { project.isDisposed })
         } catch (e: Exception) {
+            if (e is ControlFlowException || e is CancellationException) throw e
             thisLogger().debug("scan failed", e)
         } finally {
             scanning.set(false)
             firstScan.countDown()
             rerunPendingForce()
         }
+    }
+
+    // Ошибка чтения одного источника не прерывает обновление второго.
+    private inline fun scan(
+        source: String, previous: List<SessionSummary>, block: () -> List<SessionSummary>,
+    ): List<SessionSummary> = try {
+        block()
+    } catch (e: Exception) {
+        if (e is ControlFlowException || e is CancellationException) throw e
+        thisLogger().debug("cannot scan $source sessions", e)
+        previous
     }
 
     private fun rerunPendingForce() {

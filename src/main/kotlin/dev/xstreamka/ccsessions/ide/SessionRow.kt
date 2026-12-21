@@ -25,6 +25,7 @@ import java.awt.RenderingHints
 import java.awt.geom.Area
 import java.time.Duration
 import javax.swing.BoxLayout
+import javax.swing.Icon
 import javax.swing.JLabel
 import javax.swing.JList
 import javax.swing.JPanel
@@ -200,6 +201,7 @@ class SessionCellRenderer(private val showProject: () -> Boolean) {
 
         val gray = if (selected) SimpleTextAttributes(SimpleTextAttributes.STYLE_SMALLER, fg) else SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES
         val parts = buildList {
+            add(s.providerName)
             s.updatedAt?.let { add(RelativeTime.relative(it)) }
             s.gitBranch?.let { add("⎇ $it") }
             add(CcBundle.message("row.prompts", s.prompts))
@@ -209,8 +211,8 @@ class SessionCellRenderer(private val showProject: () -> Boolean) {
             if (value.contentMatch) add(CcBundle.message("row.contentMatch"))
             if (s.isSdk) add("SDK")
         }
-        // Пункты («5 нояб.», «⎇ ветка», …) переносятся целиком, разделитель «·» в начале и конце строки не ставится
-        info.setItems(parts, "  ·  ", gray, width, fg)
+        // Значок рядом с названием провайдера не отнимает места у заголовка и кнопки «Завершить».
+        info.setItems(parts, "  ·  ", gray, width, fg, if (s.isCodex) CcIcons.Codex else CcIcons.Claude)
 
         val l = value.live
         if (l != null && live != null && live != LiveStatus.ENDED) {
@@ -335,20 +337,24 @@ private class WrappedText : JPanel() {
     }
 
     /** Переносить целыми пунктами [items], между пунктами в одной строке — [sep]. */
-    fun setItems(items: List<String>, sep: String, attrs: SimpleTextAttributes, width: Int, fg: Color) {
-        layOut(items.map { Piece(it, attrs) }, width, fg, Int.MAX_VALUE, sep = Piece(sep, attrs))
+    fun setItems(items: List<String>, sep: String, attrs: SimpleTextAttributes, width: Int, fg: Color, icon: Icon) {
+        layOut(items.map { Piece(it, attrs) }, width, fg, Int.MAX_VALUE, sep = Piece(sep, attrs), icon = icon)
     }
 
     fun firstLineHeight(): Int = pool.firstOrNull()?.takeIf { used > 0 }?.preferredSize?.height ?: 0
 
-    private fun layOut(tokens: List<Piece>, width: Int, fg: Color, maxLines: Int, sep: Piece?) {
+    private fun layOut(tokens: List<Piece>, width: Int, fg: Color, maxLines: Int, sep: Piece?, icon: Icon? = null) {
         val out = ArrayList<MutableList<Piece>>()
         var line = ArrayList<Piece>()
         var lineW = 0
+        val iconGap = JBUI.scale(4)
+        // Только первая строка уже на ширину значка и зазора до текста.
+        var available = if (icon == null) width else width - icon.iconWidth - iconGap
         fun newLine() {
             out += line
             line = ArrayList()
             lineW = 0
+            available = width
         }
         for (t in tokens) {
             var text = t.text
@@ -356,7 +362,7 @@ private class WrappedText : JPanel() {
             if (text.isEmpty()) continue
             val sepW = if (sep != null && line.isNotEmpty()) measure(sep.text, sep.attrs) else 0
             val fit = measure(text.trimEnd(), t.attrs)
-            if (line.isNotEmpty() && lineW + sepW + fit > width) {
+            if (line.isNotEmpty() && lineW + sepW + fit > available) {
                 newLine()
                 text = text.trimStart()
             }
@@ -365,9 +371,9 @@ private class WrappedText : JPanel() {
                 lineW += sepW
             }
             // Слово шире строки — режем по буквам
-            while (line.isEmpty() && text.length > 1 && measure(text.trimEnd(), t.attrs) > width) {
+            while (line.isEmpty() && text.length > 1 && measure(text.trimEnd(), t.attrs) > available) {
                 var n = text.length - 1
-                while (n > 1 && measure(text.substring(0, n), t.attrs) > width) n--
+                while (n > 1 && measure(text.substring(0, n), t.attrs) > available) n--
                 line += Piece(text.substring(0, n), t.attrs)
                 newLine()
                 text = text.substring(n)
@@ -392,6 +398,10 @@ private class WrappedText : JPanel() {
             c.clear()
             c.isVisible = i < used
             if (i < used) {
+                if (i == 0 && icon != null) {
+                    c.icon = icon
+                    c.iconTextGap = iconGap
+                }
                 c.foreground = fg
                 // Соседние куски одного стиля — одним фрагментом: пробелы на стыке отдельных фрагментов могут не отрисоваться
                 val merged = ArrayList<Piece>()

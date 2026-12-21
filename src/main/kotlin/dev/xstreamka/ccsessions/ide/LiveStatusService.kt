@@ -8,6 +8,8 @@ import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.util.concurrency.AppExecutorUtil
 import dev.xstreamka.ccsessions.core.LiveState
+import dev.xstreamka.ccsessions.core.CodexIds
+import dev.xstreamka.ccsessions.core.CodexTransitions
 import dev.xstreamka.ccsessions.core.LiveTracker
 import dev.xstreamka.ccsessions.core.LiveTransition
 import java.nio.file.Path
@@ -25,6 +27,7 @@ class LiveStatusService : Disposable {
     private val trackers = LinkedHashMap<Path, LiveTracker>()
     private val polledOnce = HashSet<Path>()
     private val lock = Any()
+    private val codex = CodexTransitions()
     @Volatile private var states: Map<String, LiveState> = emptyMap()
     private var future: ScheduledFuture<*>? = null
     private var ticks = 0L
@@ -42,14 +45,21 @@ class LiveStatusService : Disposable {
         }
     }
 
-    fun state(sessionId: String): LiveState? = states[sessionId]
+    // Восстановление вкладок может начаться между окончанием индексации и ближайшим опросом.
+    fun state(sessionId: String): LiveState? = if (CodexIds.isCodex(sessionId)) {
+        if (CcSettings.get().codexEnabled) CodexCatalog.state(sessionId) else null
+    } else states[sessionId]
     fun all(): Map<String, LiveState> = states
 
     private fun safePoll(initial: Boolean) {
         try {
             var newTracker = false
             val transitions = synchronized(lock) {
-                for (cp in CcData.allPaths()) {
+                val settings = CcSettings.get()
+                if (!settings.claudeEnabled) {
+                    trackers.clear()
+                    polledOnce.clear()
+                } else for (cp in CcData.allPaths()) {
                     val dir = cp.eventsDir
                     if (!trackers.containsKey(dir)) trackers[dir] = LiveTracker(dir)
                 }
@@ -70,6 +80,12 @@ class LiveStatusService : Disposable {
                         merged.putAll(runCatching { tracker.snapshot() }.getOrDefault(emptyMap()))
                     }
                 }
+                if (settings.codexEnabled) {
+                    val current = CodexCatalog.states()
+                    t.addAll(codex.update(current, System.currentTimeMillis()))
+                    merged.putAll(current)
+                } else codex.clear()
+                if (merged.keys != states.keys) newTracker = true
                 states = merged
                 t
             }

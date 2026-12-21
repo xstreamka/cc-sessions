@@ -4,37 +4,43 @@
     <vendor url="https://github.com/xstreamka">XStreamka</vendor>
 
     <description><![CDATA[
-    <p>Session manager for Claude Code CLI: browse, resume, archive and clean up your Claude Code sessions right in the IDE.</p>
+    <p>Manage local Claude Code and Codex sessions in your JetBrains IDE. Browse both agents in one panel or filter by agent. Double-click a session to resume it in the built-in terminal, in a tab next to your files.</p>
     <ul>
-      <li>Sessions panel for the current project (from <code>~/.claude/projects</code>), grouped by day: search including full text, favorites, tags, rename (the name works with <code>claude --resume &lt;name&gt;</code>).</li>
-      <li>Resume or fork a session in one click, in a built-in terminal tab next to your files, with your own Claude Code plugins, hooks and status line.</li>
-      <li>Live status of parallel sessions via an asynchronous hook: thinking, running a tool, waiting for permission, finished.</li>
-      <li>Transcript viewer: Markdown, collapsed tool calls, diffs of edits, file navigation, export to Markdown.</li>
-      <li>Archive and delete sessions; the archive is shared with JetBrains Air.</li>
+      <li>Start a new session, continue a conversation or fork it. Restore open tabs and the sessions panel when you reopen a project.</li>
+      <li>Group sessions by day, search conversations, add tags and mark favorites. View transcripts and export them to Markdown.</li>
+      <li>Follow session activity and receive notifications in the IDE or on your desktop. Claude Code reports events through an optional hook. Codex status and notifications depend on the events in its local logs.</li>
+      <li>For Claude Code, you can also move a session to another project, review edit diffs and open files from the transcript.</li>
     </ul>
-    <p><b>What the plugin changes on disk</b> (only on your action, with confirmation where it matters):</p>
+    <p><b>Local data and actions</b></p>
     <ul>
-      <li>Enabling live status adds separate asynchronous hook entries to <code>~/.claude/settings.json</code> (a backup is made first; your own hooks are left untouched) and installs a small hook binary to <code>~/.claude/cc-sessions/bin</code>.</li>
-      <li>Archive and Rename append a title record to the session transcript, in the same format Claude Code <code>/rename</code> and JetBrains Air use.</li>
-      <li>Delete permanently removes the session transcript and its service files.</li>
+      <li>CC Sessions reads local history from <code>~/.claude/projects</code> and <code>~/.codex/sessions</code> by default. It stores favorites, tags and other local preferences in <code>~/.claude/cc-sessions/meta.json</code>.</li>
+      <li>Enabling Claude Code live status backs up <code>settings.json</code>, adds asynchronous hooks and installs a helper under <code>~/.claude/cc-sessions/bin</code>.</li>
+      <li>For Claude Code, renaming or archiving a session writes a title to its transcript, compatible with JetBrains Air. For Codex, names and archive flags set here apply only in CC Sessions.</li>
+      <li>Deletion is permanent and requires confirmation. For Claude Code, the plugin removes the transcript and its related files. For Codex, the CLI deletes the selected session and its child sessions.</li>
     </ul>
-    <p>Nothing is sent over the network. Requires Claude Code CLI.</p>
-    <p>The UI is available in English and Russian: it follows the IDE language and can be switched in Settings → Tools → CC Sessions.</p>
-    <p>Unofficial plugin, not affiliated with Anthropic.</p>
+    <p>Install the CLI for each agent you want to run. Choose your agents and UI language (English or Russian) in Settings → Tools → CC Sessions.</p>
+    <p>Unofficial plugin. Independent of Anthropic and OpenAI.</p>
     <hr/>
-    <p>Менеджер сессий Claude Code вокруг настоящего CLI.</p>
+    <p>Управляйте локальными сессиями Claude Code и Codex в одной панели JetBrains IDE. Можно показать сессии обоих агентов или выбрать одного. Двойной клик продолжает сессию во встроенном терминале на вкладке рядом с файлами.</p>
     <ul>
-      <li>Панель сессий проекта из <code>~/.claude/projects</code> с группировкой по дням: поиск (в т. ч. по тексту), избранное, теги, переименование (имя работает в <code>claude --resume &lt;имя&gt;</code>).</li>
-      <li>Продолжить / ответвить сессию в один клик — во вкладке встроенного терминала рядом с файлами, с вашими плагинами, хуками и статуслайном.</li>
-      <li>Live-статус параллельных сессий через асинхронный хук: думает, выполняет инструмент, ждёт разрешения, закончила.</li>
-      <li>Просмотр транскрипта: Markdown, свёрнутые вызовы инструментов, diff правок, переход к файлам, экспорт в Markdown.</li>
-      <li>Архив и удаление сессий; архив общий с JetBrains Air.</li>
+      <li>Начинайте новые сессии, продолжайте диалоги и создавайте ответвления. При открытии проекта плагин может вернуть панель и открытые вкладки.</li>
+      <li>Группируйте сессии по дням, ищите по переписке, добавляйте теги и избранное. Историю можно просмотреть и экспортировать в Markdown.</li>
+      <li>Следите за ходом работы и получайте уведомления в IDE или на рабочем столе. Для Claude Code можно включить хук. Статусы и уведомления Codex зависят от событий в локальных журналах.</li>
+      <li>Для Claude Code также доступны перенос сессий между проектами, просмотр изменений и переход к файлам из транскрипта.</li>
     </ul>
-    <p>Интерфейс доступен на английском и русском: язык следует языку IDE и переключается в Settings → Tools → CC Sessions.</p>
-    <p>Неофициальный плагин, не связан с Anthropic.</p>
+    <p>Архив и переименование Claude Code совместимы с JetBrains Air. Для Codex эти действия применяются только в CC Sessions. Удаление необратимо и требует подтверждения. Вместе с сессией Codex удаляются её дочерние сессии.</p>
+    <p>Установите CLI нужного агента. Выбрать агентов и язык интерфейса (русский или английский) можно в Settings → Tools → CC Sessions.</p>
+    <p>Неофициальный плагин, не связан с Anthropic и OpenAI.</p>
     ]]></description>
 
     <change-notes><![CDATA[
+    <p><b>1.4.0</b></p>
+    <ul>
+      <li>Manage local Codex sessions alongside Claude Code. Filter the list by agent or show both. When both agents are enabled, each new session starts with an agent chooser, regardless of the list filter.</li>
+      <li>Resume or fork a Codex session, search its transcript, export it to Markdown and restore tabs after an IDE restart. Codex status and notifications use local session events.</li>
+      <li>Favorites, tags, custom names and archive flags for Codex stay in CC Sessions. Deleting a session through Codex CLI also deletes its child sessions. The plugin asks for confirmation and checks whether the selected session is running or open in a plugin terminal tab.</li>
+      <li>Choose agents and set the Codex CLI path in Settings → Tools → CC Sessions. WSL projects use the distribution’s <code>~/.codex</code> directory. The CLI bundled with ChatGPT on Linux runs with <code>--no-daemon</code>.</li>
+    </ul>
     <p><b>1.3.1</b></p>
     <ul>
       <li>WSL2 projects: when the IDE on Windows opens a project from WSL2 (<code>\\wsl.localhost\…</code> or <code>\\wsl$\…</code>), the plugin works with Claude Code inside the distribution — session list, resume, live status and notifications, delete and move. <b>Enable live status</b> installs the Linux hook inside the distribution. <code>CLAUDE_CONFIG_DIR</code> inside WSL is not supported.</li>

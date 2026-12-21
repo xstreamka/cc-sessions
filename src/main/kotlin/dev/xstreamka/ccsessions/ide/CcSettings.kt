@@ -6,12 +6,17 @@ import com.intellij.openapi.components.SimplePersistentStateComponent
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
+import dev.xstreamka.ccsessions.core.CodexIds
 
 @Service(Service.Level.APP)
 @State(name = "CcSessionsSettings", storages = [Storage("cc-sessions.xml")])
 class CcSettings : SimplePersistentStateComponent<CcSettings.S>(S()) {
 
     class S : BaseState() {
+        var claudeEnabled by property(true)
+        var codexEnabled by property(true)
+        var codexCommand by string("codex")
+        var providerFilter by string("all")
         /** Как запускать Claude Code: `claude`, полный путь или `npx @anthropic-ai/claude-code`. */
         var claudeCommand by string("claude")
         /** Доп. аргументы для новой сессии. */
@@ -63,6 +68,8 @@ class CcSettings : SimplePersistentStateComponent<CcSettings.S>(S()) {
             val expanded = if (raw == "~" || raw.startsWith("~/")) System.getProperty("user.home") + raw.substring(1) else raw
             return java.nio.file.Paths.get(expanded)
         }
+
+        fun enabled(id: String): Boolean = if (CodexIds.isCodex(id)) get().codexEnabled else get().claudeEnabled
 
         fun get(): S = service<CcSettings>().state
     }

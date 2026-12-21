@@ -12,6 +12,7 @@ import com.intellij.openapi.wm.ToolWindowId
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.openapi.wm.ex.ToolWindowManagerListener
 import com.intellij.util.concurrency.AppExecutorUtil
+import dev.xstreamka.ccsessions.core.CodexIds
 import dev.xstreamka.ccsessions.core.SessionIndex
 import dev.xstreamka.ccsessions.core.SessionMeta
 import dev.xstreamka.ccsessions.core.SessionSummary
@@ -21,18 +22,33 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
+ * Непроверенные ключи оставляем до следующего открытия проекта. Если передать их в TabsRestore
+ * как отсутствующие, они попадут в drop и исчезнут из workspace.
+ */
+internal fun restoreCandidates(
+    ids: List<String>, scanned: Boolean, enabled: (String) -> Boolean, codexAvailable: (String) -> Boolean,
+): List<String> = ids.filter { id ->
+    when {
+        !enabled(id) -> false
+        CodexIds.isCodex(id) -> scanned && codexAvailable(id)
+        // Повреждённый ключ из workspace не должен превратиться в имя файла или аргумент Claude.
+        else -> !id.startsWith("codex-")
+    }
+}
+
+/**
  * Восстановление после перезапуска IDE того, что плагин открывал в проекте (см. [CcOpenTabs]): панель
- * CC Sessions, вкладки транскриптов и вкладки сессий (снова `claude --resume <id>`, как «Продолжить», без диалогов).
+ * CC Sessions, вкладки транскриптов и вкладки сессий (как «Продолжить», без диалогов).
  *
  * Открытие проекта не блокируется: сводки и проверки — в фоне (ждём первый скан индекса), вкладки открываются на
  * EDT, когда окна инструментов проекта уже зарегистрированы ([ToolWindowManager.invokeLater]). Уведомлений нет;
  * ошибки — только в лог. Открытые заново вкладки записываются в [CcOpenTabs] обычным путём — без дублей, в том же
- * порядке; пропущенные id из сохранённых списков убираются — кроме сессий, которые сейчас ведёт другой claude
- * (в том числе в другом открытом проекте): их не открываем, но оставляем в списке до следующего открытия.
+ * порядке. Работающие в другом проекте сессии, выключенные источники и временно недоступные журналы Codex
+ * оставляем в списке до следующего открытия проекта.
  *
  * Восстановление идёт один раз на открытие проекта: отметка в системных свойствах JVM переживает перезагрузку
  * плагина (динамическое обновление) — иначе во вкладки, пережившие перезагрузку, запустился бы второй
- * `claude --resume`. Отметка снимается при закрытии проекта ([clearRestoredMarker]), чтобы при повторном открытии
+ * процесс. Отметка снимается при закрытии проекта ([clearRestoredMarker]), чтобы при повторном открытии
  * в той же IDE восстановление сработало снова.
  *
  * Настройка выключена — ничего не открываем, а сохранённые списки сессий и транскриптов очищаем: иначе, включив
@@ -41,7 +57,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 object CcRestore {
     private val LOG = logger<CcRestore>()
 
-    /** Сколько ждать первого скана индекса; не дождались — сводки берём прямо из файлов. */
+    /** Сколько ждать первого скана индекса. После тайм-аута прямо из файлов читаем только Claude. */
     private const val FIRST_SCAN_WAIT_MS = 30_000L
 
     /** Вызывать из [CcStartup] после запуска индекса и live-статусов. */
@@ -83,7 +99,7 @@ object CcRestore {
     private fun markerKey(project: Project) = "cc-sessions.restored." + project.locationHash
 
     /** Убрать id из сохранённых списков, кроме тех, чья вкладка к этому моменту открыта (проверка — на EDT). */
-    private fun forget(project: Project, tabs: CcOpenTabs, sessionIds: Collection<String>, transcriptIds: Collection<String>) {
+    internal fun forget(project: Project, tabs: CcOpenTabs, sessionIds: Collection<String>, transcriptIds: Collection<String>) {
         val launcher = TerminalLauncher.get(project)
         tabs.forget(
             sessionIds, transcriptIds,
@@ -139,7 +155,7 @@ object CcRestore {
         if (project.isDisposed) return
         val svc = SessionsService.get(project)
         val scanned = svc.awaitFirstScan(FIRST_SCAN_WAIT_MS)
-        if (!scanned) LOG.info("first session scan is not finished, restoring from transcript files")
+        if (!scanned) LOG.info("first session scan is not finished, restoring Claude from files and keeping Codex tabs for later")
         if (project.isDisposed) return
         // Скан не дождались или он упал до чтения меты (мета пуста) — читаем её сами: нужна для проверки архива
         val meta: Map<String, SessionMeta> = svc.meta.takeIf { scanned && it.isNotEmpty() } ?: try {
@@ -151,16 +167,17 @@ object CcRestore {
         val live = LiveStatusService.get()
         val now = System.currentTimeMillis()
 
-        // Сводка сессии: из индекса проекта, иначе (сессия из другого проекта) — прямо из её файла
+        // За пределами проекта у Codex есть общий индекс. Только для Claude ищем файл и разбираем его сами.
         val index = SessionIndex()
         val summaries = HashMap<String, SessionSummary?>()
         fun summary(id: String): SessionSummary? = summaries.getOrPut(id) {
+            if (CodexIds.isCodex(id)) return@getOrPut TranscriptEditorProvider.codexSource(project, id)
             svc.find(id)?.takeIf { s -> s.file?.let(Files::isRegularFile) == true }
                 ?: TranscriptEditorProvider.transcriptFile(project, id)?.let(index::summarize)
         }
 
         val sessionPlan = TabsRestore.sessions(
-            sessionIds,
+            restoreCandidates(sessionIds, scanned, CcSettings.Companion::enabled) { summary(it)?.isEmpty == false },
             // Пустую сессию (ни одного сообщения) claude не продолжит — считаем, что её нет
             exists = { id -> summary(id)?.isEmpty == false },
             archived = { id -> meta[id]?.archived == true || summary(id)?.archivedInAir == true },
@@ -169,7 +186,9 @@ object CcRestore {
             active = { id -> live.state(id)?.let { TabsRestore.runningElsewhere(it, closedAt, now) } == true },
         )
         val transcriptPlan = TabsRestore.transcripts(
-            transcriptIds, exists = { id -> TranscriptEditorProvider.transcriptFile(project, id) != null },
+            restoreCandidates(transcriptIds, scanned, CcSettings.Companion::enabled) { summary(it) != null },
+            // Доступность файла Codex уже проверена выше в фоне.
+            exists = { id -> CodexIds.isCodex(id) || TranscriptEditorProvider.transcriptFile(project, id) != null },
         )
         val toResume = sessionPlan.restore.mapNotNull { id -> summary(id) }
         if (sessionPlan.drop.isNotEmpty() || transcriptPlan.drop.isNotEmpty()) {
@@ -183,10 +202,12 @@ object CcRestore {
             forget(project, tabs, sessionPlan.drop, transcriptPlan.drop)
             for (id in transcriptPlan.restore) {
                 if (stopped(project, tabs)) return@invokeLater
+                if (!CcSettings.enabled(id)) continue
                 safely("transcript $id") { TranscriptEditorProvider.open(project, id) }
             }
             for (s in toResume) {
                 if (stopped(project, tabs)) return@invokeLater
+                if (!CcSettings.enabled(s.id)) continue
                 // Проверка ещё раз — в момент запуска вкладки (на EDT): проект могли начать закрывать, а сессию —
                 // открыть в другом проекте, восстановление которого запустило вкладку раньше
                 safely("session ${s.id}") { launcher.resume(s, meta[s.id]?.alias, skip = { skipLaunch(project, tabs, s.id) }) }
@@ -198,12 +219,12 @@ object CcRestore {
     private fun stopped(project: Project, tabs: CcOpenTabs): Boolean = project.isDisposed || tabs.isClosing()
 
     /**
-     * Не запускать `claude --resume` во время восстановления (вызывается на EDT перед созданием вкладки): проект
-     * закрывается или вкладка этой сессии уже открыта плагином в другом открытом проекте. id остаётся в списке.
+     * Последняя проверка на EDT перед созданием вкладки: проект закрывается, источник выключен
+     * или вкладка этой сессии уже открыта плагином в другом проекте. Ключ остаётся в списке.
      */
     private fun skipLaunch(project: Project, tabs: CcOpenTabs, sessionId: String): Boolean = try {
         when {
-            stopped(project, tabs) -> true
+            stopped(project, tabs) || !CcSettings.enabled(sessionId) -> true
             openInOtherProject(project, sessionId) -> {
                 LOG.info("session $sessionId is open in another project, kept for later")
                 true

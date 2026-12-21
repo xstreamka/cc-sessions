@@ -8,6 +8,7 @@ import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import com.intellij.util.messages.Topic
 import dev.xstreamka.ccsessions.core.ClaudePaths
+import dev.xstreamka.ccsessions.core.CodexPaths
 import dev.xstreamka.ccsessions.core.LiveState
 import dev.xstreamka.ccsessions.core.LiveTransition
 import dev.xstreamka.ccsessions.core.MetaStore
@@ -84,7 +85,12 @@ object CcData {
     fun allPaths(): List<ClaudePaths> = listOf(paths) + wslRoots.values
 
     /** Корень, в каталоге данных ([ClaudePaths.configDir]) которого лежит [file]. */
-    fun pathsOfFile(file: Path): ClaudePaths? = allPaths().firstOrNull { file.startsWith(it.configDir) }
+    fun pathsOfFile(file: Path): ClaudePaths? = CodexCatalog.pathsOfFile(file)
+        ?: allPaths().firstOrNull { file.startsWith(it.configDir) }
+
+    fun codexSummary(id: String): SessionSummary? = CodexCatalog.summary(id)
+
+    fun codexCommand(wsl: Boolean = false): String = CodexPaths.command(CcSettings.get().codexCommand, wsl)
 
     const val NOTIFICATION_GROUP = "CC Sessions"
 

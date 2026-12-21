@@ -48,6 +48,7 @@ object WslPaths {
         candidates.firstOrNull { isDir(dirOf(root, it).resolve(".claude/projects/$encoded")) }?.let { return it }
         Regex("^(/home/[^/]+)(/.*)?$").find(linuxProjectPath)?.let { return it.groupValues[1] }
         return candidates.filter { isDir(dirOf(root, it).resolve(".claude")) }.singleOrNull()
+            ?: candidates.filter { isDir(dirOf(root, it).resolve(".codex/sessions")) }.singleOrNull()
     }
 
     private fun dirOf(root: Path, linux: String): Path = root.resolve(linux.removePrefix("/"))

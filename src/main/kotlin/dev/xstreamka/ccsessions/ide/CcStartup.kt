@@ -16,6 +16,8 @@ import com.intellij.openapi.wm.WindowManager
 import dev.xstreamka.ccsessions.core.ClaudePaths
 import dev.xstreamka.ccsessions.core.LiveStatus
 import dev.xstreamka.ccsessions.core.LiveTransition
+import dev.xstreamka.ccsessions.core.CodexIds
+import dev.xstreamka.ccsessions.core.CodexPaths
 import java.awt.Frame
 import java.awt.KeyboardFocusManager
 import java.awt.Window
@@ -37,6 +39,7 @@ class CcStartup : ProjectActivity {
             if (e is ControlFlowException || e is CancellationException) throw e
             thisLogger().warn("cannot restore open tabs", e)
         }
+        if (!CcSettings.get().claudeEnabled) return
         val hookPaths = CcData.pathsFor(project)
         if (HookInstaller.isInstalled(hookPaths)) {
             runCatching { HookInstaller.syncBinary(hookPaths) }.onFailure { thisLogger().warn("cannot sync hook binary", it) } // обновляем бинарник после апдейта плагина
@@ -94,33 +97,37 @@ object LiveNotifier {
 
     private fun handle(t: LiveTransition) {
         val st = CcSettings.get()
+        val sid = t.after.sessionId
+        if (!CcSettings.enabled(sid)) return
+        val codex = CodexIds.isCodex(sid)
         val before = t.before?.status
         val after = t.after.status
         val kind = when {
             after == LiveStatus.WAITING_PERMISSION && before != LiveStatus.WAITING_PERMISSION && st.notifyOnPermission -> "perm"
-            after == LiveStatus.IDLE && before != null && before.active && st.notifyOnIdle -> "idle"
+            after == LiveStatus.IDLE && st.notifyOnIdle && (if (codex) t.after.turnEnded else before?.active == true) -> "idle"
             // только в момент конца хода, а не после разрешения, которое запрашивал фоновый агент
             after == LiveStatus.BACKGROUND && t.before?.turnEnded == false && t.after.turnEnded && st.notifyOnBackground -> "background"
             after == LiveStatus.ERROR && st.notifyOnIdle -> "error"
             else -> return
         }
-        val project = projectFor(t.after.cwd) ?: return
+        val source = if (codex) CcData.codexSummary(sid) else null
+        val root = source?.file?.let(CcData::pathsOfFile)
+        val project = projectFor(t.after.cwd, root) ?: return
         if (st.notifyOnlyWhenInactive && isProjectWindowFocused(project)) return
         val summary = SessionsService.get(project).find(t.after.sessionId)
         val alias = SessionsService.get(project).meta[t.after.sessionId]?.alias
-        val name = alias ?: summary?.title ?: t.after.sessionId.take(8)
+        val name = alias ?: summary?.title ?: source?.title ?: CodexIds.native(sid).take(8)
         val (title, type) = when (kind) {
-            "perm" -> CcBundle.message("notify.live.permission") to NotificationType.WARNING
-            "error" -> CcBundle.message("notify.live.error") to NotificationType.ERROR
+            "perm" -> CcBundle.message(if (codex) "notify.codex.permission" else "notify.live.permission") to NotificationType.WARNING
+            "error" -> CcBundle.message(if (codex) "notify.codex.error" else "notify.live.error") to NotificationType.ERROR
             "background" -> CcBundle.message("notify.live.background") to NotificationType.INFORMATION
-            else -> CcBundle.message("notify.live.idle") to NotificationType.INFORMATION
+            else -> CcBundle.message(if (codex) "notify.codex.idle" else "notify.live.idle") to NotificationType.INFORMATION
         }
         val details = when (kind) {
             "perm" -> t.after.describe()
             "error" -> t.after.error.orEmpty()
             else -> t.after.lastMessage.orEmpty()
         }
-        val sid = t.after.sessionId
         val shortDetails = if (details.isNotBlank()) StringUtil.shortenTextWithEllipsis(details, 200, 0) else ""
         val showSession = {
             if (!TerminalLauncher.get(project).focus(sid)) {
@@ -180,14 +187,15 @@ object LiveNotifier {
     }
 
     /** Проект, в каталоге которого (или внутри) работала сессия. */
-    private fun projectFor(cwd: String?): Project? {
+    private fun projectFor(cwd: String?, root: ClaudePaths?): Project? {
         val open = ProjectManager.getInstance().openProjects.filter { !it.isDisposed && it.basePath != null }
         if (cwd == null) return open.singleOrNull()
         return open
             .filter { p ->
                 runCatching {
                     val paths = CcData.pathsFor(p)
-                    if (paths.isWsl) ClaudePaths.isWithin(paths.toClaude(p.basePath!!), cwd)
+                    if (root != null) root.configDir == paths.configDir && CodexPaths.belongs(paths.toClaude(p.basePath!!), cwd)
+                    else if (paths.isWsl) ClaudePaths.isWithin(paths.toClaude(p.basePath!!), cwd)
                     else Paths.get(cwd).normalize().startsWith(Paths.get(p.basePath!!).normalize())
                 }.getOrDefault(false)
             }

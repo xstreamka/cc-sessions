@@ -1,6 +1,7 @@
 package dev.xstreamka.ccsessions.ide
 
 import com.intellij.openapi.util.IconLoader
+import com.intellij.terminal.icons.TerminalIcons
 import com.intellij.ui.JBColor
 import com.intellij.ui.scale.JBUIScale
 import com.intellij.util.ui.JBUI
@@ -14,6 +15,8 @@ import javax.swing.Icon
 
 object CcIcons {
     @JvmField val ToolWindow: Icon = IconLoader.getIcon("/icons/ccSessions.svg", CcIcons::class.java)
+    val Claude: Icon = IconLoader.getIcon("/icons/claude.svg", CcIcons::class.java)
+    val Codex: Icon = TerminalIcons.Agents.Codex
 
     val WORKING = JBColor(0x2F80ED, 0x4C9AFF)
     val WAITING = JBColor(0xD97706, 0xF0A030)

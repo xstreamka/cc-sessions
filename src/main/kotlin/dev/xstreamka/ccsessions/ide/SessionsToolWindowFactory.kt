@@ -25,8 +25,13 @@ class SessionsToolWindowFactory : ToolWindowFactory, DumbAware {
 
     private fun addPanel(project: Project, toolWindow: ToolWindow) {
         val panel = SessionsPanel(project, toolWindow)
-        // Имя вкладки выводится в заголовке рядом с названием окна: «CC Sessions · сессии Claude Code»
-        val content = ContentFactory.getInstance().createContent(panel, CcBundle.message("toolwindow.tab"), false)
+        val s = CcSettings.get()
+        val caption = when {
+            !s.codexEnabled -> CcBundle.message("toolwindow.tab")
+            !s.claudeEnabled -> "Codex"
+            else -> "Claude Code · Codex"
+        }
+        val content = ContentFactory.getInstance().createContent(panel, caption, false)
         Disposer.register(content, panel)
         toolWindow.contentManager.addContent(content)
     }

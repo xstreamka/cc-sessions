@@ -1,6 +1,7 @@
 package dev.xstreamka.ccsessions.ide
 
 import com.intellij.openapi.options.BoundConfigurable
+import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogPanel
@@ -11,8 +12,10 @@ import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.columns
 import com.intellij.ui.dsl.builder.panel
+import com.intellij.ui.dsl.builder.selected
 import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.intellij.ui.layout.selectedValueMatches
+import javax.swing.JCheckBox
 
 class CcConfigurable : BoundConfigurable("CC Sessions") {
 
@@ -25,6 +28,19 @@ class CcConfigurable : BoundConfigurable("CC Sessions") {
                 comboBox(languages, textListCellRenderer { lang -> lang?.let { CcBundle.message("settings.language.$it") } })
                     .bindItem({ s.uiLanguage?.takeIf { it in languages } ?: CcLanguage.AUTO }, { s.uiLanguage = it ?: CcLanguage.AUTO })
                     .comment(CcBundle.message("settings.language.comment"))
+            }
+            lateinit var claude: Cell<JCheckBox>
+            lateinit var codex: Cell<JCheckBox>
+            group(CcBundle.message("settings.providers")) {
+                row {
+                    claude = checkBox("Claude Code").bindSelected(s::claudeEnabled)
+                    codex = checkBox("Codex").bindSelected(s::codexEnabled)
+                }
+                row(CcBundle.message("settings.codex.command")) {
+                    textField().bindText({ s.codexCommand.orEmpty() }, { s.codexCommand = it.trim().ifBlank { "codex" } })
+                        .columns(COLUMNS_LARGE)
+                        .comment(CcBundle.message("settings.codex.comment"))
+                }.enabledIf(codex.selected)
             }
             group(CcBundle.message("settings.group.launch")) {
                 row(CcBundle.message("settings.command")) {
@@ -40,6 +56,8 @@ class CcConfigurable : BoundConfigurable("CC Sessions") {
                     textField().bindText({ s.resumeArgs.orEmpty() }, { s.resumeArgs = it }).columns(COLUMNS_LARGE)
                         .comment(CcBundle.message("settings.resumeArgs.comment"))
                 }
+            }.enabledIf(claude.selected)
+            group(CcBundle.message("settings.tabs")) {
                 row {
                     checkBox(CcBundle.message("settings.openInEditor")).bindSelected(s::openInEditor)
                         .comment(CcBundle.message("settings.openInEditor.comment"))
@@ -92,14 +110,21 @@ class CcConfigurable : BoundConfigurable("CC Sessions") {
                     button(CcBundle.message(if (installed) "settings.hook.reinstall" else "button.install")) { HookInstaller.install(currentProject()) }
                     button(CcBundle.message("settings.hook.remove")) { HookInstaller.uninstall(currentProject()) }
                 }
-            }
+            }.enabledIf(claude.selected)
+            validateProviders = { claude.component.isSelected || codex.component.isSelected }
         }
     }
 
+    private var validateProviders = { true }
+
     override fun apply() {
+        if (!validateProviders()) throw ConfigurationException(CcBundle.message("settings.providers.required"))
         val localeBefore = CcLanguage.locale()
+        val before = CcSettings.get().let { it.claudeEnabled to it.codexEnabled }
         super.apply()
-        if (CcLanguage.locale() != localeBefore) CcLanguage.fireChanged()
+        val s = CcSettings.get()
+        val providersChanged = before != (s.claudeEnabled to s.codexEnabled)
+        if (CcLanguage.locale() != localeBefore || providersChanged) CcLanguage.fireChanged()
         ProjectManager.getInstance().openProjects.forEach { SessionsService.get(it).requestRefresh() }
     }
 

@@ -29,6 +29,7 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.openapi.diagnostic.thisLogger
 import dev.xstreamka.ccsessions.core.AirArchive
+import dev.xstreamka.ccsessions.core.CodexParser
 import dev.xstreamka.ccsessions.core.I18n
 import dev.xstreamka.ccsessions.core.LiveStatus
 import dev.xstreamka.ccsessions.core.MarkdownExport
@@ -63,10 +64,28 @@ object SessionActions {
         if (descriptionKey != null) description = CcBundle.message(descriptionKey)
     }
 
-    /** Новая сессия сразу, без вопроса об имени (назвать можно потом через «Переименовать…»). */
+    /** Новая сессия без запроса имени. Если включены оба агента, всегда показываем меню выбора независимо от фильтра списка. */
     fun startNew(project: Project) {
-        TerminalLauncher.get(project).newSession(null)
-        SessionsService.get(project).requestRefresh()
+        val settings = CcSettings.get()
+        fun launch(codex: Boolean) {
+            if (project.isDisposed) return
+            val launcher = TerminalLauncher.get(project)
+            if (codex) launcher.newCodexSession() else launcher.newSession(null)
+            SessionsService.get(project).requestRefresh()
+        }
+        when {
+            !settings.codexEnabled -> if (settings.claudeEnabled) launch(false)
+            !settings.claudeEnabled -> launch(true)
+            else -> {
+                val step = object : BaseListPopupStep<String>(
+                    CcBundle.message("cc.action.newSession"), listOf("Claude Code", "Codex"),
+                ) {
+                    override fun onChosen(selectedValue: String, finalChoice: Boolean): PopupStep<*>? =
+                        doFinalStep { launch(selectedValue == "Codex") }
+                }
+                JBPopupFactory.getInstance().createListPopup(step).showCenteredInCurrentWindow(project)
+            }
+        }
     }
 
     /**
@@ -74,6 +93,7 @@ object SessionActions {
      * Если сессия сейчас работает — сначала спросить.
      */
     fun archive(project: Project, row: SessionRow) {
+        if (CodexSessionDeletion.inProgress(row.id)) return
         if (row.liveStatus?.active == true) {
             val answer = Messages.showYesNoDialog(
                 project, CcBundle.message("dialog.archiveRunning.message"), CcBundle.message("dialog.archiveRunning.title"), null,
@@ -83,7 +103,8 @@ object SessionActions {
         TranscriptEditorProvider.close(project, row.id)
         // Пометку пишем после закрытия вкладки: работающий claude периодически переписывает название и затёр бы её
         TerminalLauncher.get(project).close(row.id) {
-            AppExecutorUtil.getAppExecutorService().execute { writeAirArchive(project, row, archived = true) }
+            if (row.summary.isCodex) SessionsService.get(project).updateMeta(row.id) { it.copy(archived = true) }
+            else AppExecutorUtil.getAppExecutorService().execute { writeAirArchive(project, row, archived = true) }
         }
     }
 
@@ -118,16 +139,29 @@ object SessionActions {
         @PropertyKey(resourceBundle = I18n.BUNDLE) private val textKey: String,
         @PropertyKey(resourceBundle = I18n.BUNDLE) private val descriptionKey: String? = null,
         icon: Icon? = null,
+        private val claudeOnly: Boolean = false,
     ) : DumbAwareAction(message(textKey), message(descriptionKey), icon) {
         override fun getActionUpdateThread() = ActionUpdateThread.BGT
         override fun update(e: AnActionEvent) {
             e.presentation.setTexts(textKey, descriptionKey)
-            e.presentation.isEnabled = e.project != null && e.getData(SessionRow.KEY) != null
+            if (descriptionKey == null) e.presentation.description = null
+            val row = e.getData(SessionRow.KEY)
+            e.presentation.isVisible = !(claudeOnly && row?.summary?.isCodex == true)
+            e.presentation.isEnabled = e.project != null && row != null && CcSettings.enabled(row.id) &&
+                !CodexSessionDeletion.inProgress(row.id)
+            if (row?.summary?.isCodex == true) {
+                when (textKey) {
+                    "cc.action.rename" -> e.presentation.description = CcBundle.message("codex.rename.description")
+                    "cc.action.resume" -> e.presentation.description = CcBundle.message("codex.resume.description")
+                    "cc.action.archive" -> e.presentation.description = CcBundle.message("codex.archive.description")
+                }
+            }
         }
 
         override fun actionPerformed(e: AnActionEvent) {
             val project = e.project ?: return
             val row = e.getData(SessionRow.KEY) ?: return
+            if (!CcSettings.enabled(row.id) || claudeOnly && row.summary.isCodex || CodexSessionDeletion.inProgress(row.id)) return
             perform(project, row)
         }
 
@@ -139,6 +173,7 @@ object SessionActions {
      * (в т.ч. ответвлённая копия из диалога), false — если пользователь отменил.
      */
     fun resume(project: Project, row: SessionRow): Boolean {
+        if (!CcSettings.enabled(row.id) || CodexSessionDeletion.inProgress(row.id)) return false
         val launcher = TerminalLauncher.get(project)
         if (launcher.focus(row.id)) {
             unarchive(project, row)
@@ -203,18 +238,22 @@ object SessionActions {
     class Rename : RowAction("cc.action.rename", "cc.action.rename.description", AllIcons.Actions.Edit) {
         override fun perform(project: Project, row: SessionRow) {
             val launcher = TerminalLauncher.get(project)
-            if (row.liveStatus?.active == true && !launcher.hasOpenTab(row.id)) {
+            if (!row.summary.isCodex && row.liveStatus?.active == true && !launcher.hasOpenTab(row.id)) {
                 Messages.showInfoMessage(
                     project, CcBundle.message("dialog.rename.otherTerminal"), CcBundle.message("dialog.rename.title"),
                 )
                 return
             }
             val input = Messages.showInputDialog(
-                project, CcBundle.message("dialog.rename.message"),
+                project, CcBundle.message(if (row.summary.isCodex) "codex.rename.message" else "dialog.rename.message"),
                 CcBundle.message("dialog.rename.title"), null, row.displayTitle, null,
             ) ?: return
             val name = SessionSummary.oneLine(input, 200)
             val service = SessionsService.get(project)
+            if (row.summary.isCodex) {
+                service.updateMeta(row.id) { it.copy(alias = name.ifBlank { null }) }
+                return
+            }
             val clearAlias = { if (row.meta.alias != null) service.updateMeta(row.id) { it.copy(alias = null) } else service.requestRefresh() }
             if (name.isEmpty()) {
                 if (row.meta.alias != null) clearAlias()
@@ -266,9 +305,10 @@ object SessionActions {
         }
     }
 
-    /** Удалить сессию навсегда: транскрипт и все её служебные файлы (см. [SessionFiles]). */
+    /** Для Codex удалением управляет его CLI, для Claude — [SessionFiles]. */
     class DeleteSession : RowAction("cc.action.delete", "cc.action.delete.description", AllIcons.General.Delete) {
         override fun perform(project: Project, row: SessionRow) {
+            if (row.summary.isCodex) return CodexSessionDeletion.confirm(project, row)
             if (row.liveStatus?.active == true || TerminalLauncher.get(project).hasOpenTab(row.id)) {
                 Messages.showWarningDialog(
                     project, CcBundle.message("dialog.delete.busy"), CcBundle.message("dialog.delete.title"),
@@ -309,7 +349,7 @@ object SessionActions {
      * Перенести сессию в другой проект (см. [SessionMove]): на выбор открытые проекты, проекты, где уже были
      * сессии Claude, и любая папка. Работающую или открытую во вкладке сессию не трогаем — Claude дописывает её файл.
      */
-    class MoveToProject : RowAction("cc.action.move", "cc.action.move.description") {
+    class MoveToProject : RowAction("cc.action.move", "cc.action.move.description", claudeOnly = true) {
         override fun perform(project: Project, row: SessionRow) {
             val busy = row.liveStatus?.active == true ||
                 ProjectManager.getInstance().openProjects.any { !it.isDisposed && TerminalLauncher.get(it).hasOpenTab(row.id) }
@@ -443,14 +483,23 @@ object SessionActions {
 
     class CopyId : RowAction("cc.action.copyId", null, AllIcons.Actions.Copy) {
         override fun perform(project: Project, row: SessionRow) =
-            CopyPasteManager.getInstance().setContents(StringSelection(row.id))
+            CopyPasteManager.getInstance().setContents(StringSelection(row.summary.nativeId))
     }
 
     class CopyResumeCommand : RowAction("cc.action.copyResumeCommand") {
         override fun perform(project: Project, row: SessionRow) {
-            val st = CcSettings.get()
-            val cd = row.summary.cwd?.let { "cd " + Shell.quote(it) + " && " }.orEmpty()
-            val cmd = cd + Shell.claude(st.claudeCommand.orEmpty(), st.resumeArgs.orEmpty(), listOf("--resume", row.id))
+            val cmd = if (row.summary.isCodex) {
+                try {
+                    TerminalLauncher.get(project).codexResumeCommand(row.summary)
+                } catch (_: IllegalArgumentException) {
+                    Messages.showWarningDialog(project, CcBundle.message("notify.codex.invalidCommand"), "CC Sessions")
+                    return
+                }
+            } else {
+                val st = CcSettings.get()
+                val cd = row.summary.cwd?.let { "cd " + Shell.quote(it) + " && " }.orEmpty()
+                cd + Shell.claude(st.claudeCommand.orEmpty(), st.resumeArgs.orEmpty(), listOf("--resume", row.id))
+            }
             CopyPasteManager.getInstance().setContents(StringSelection(cmd))
         }
     }
@@ -460,10 +509,14 @@ object SessionActions {
             val file = row.summary.file ?: return
             val descriptor = FileSaverDescriptor(CcBundle.message("dialog.export.title"), CcBundle.message("dialog.export.description"), "md")
             val base = project.basePath?.let { LocalFileSystem.getInstance().findFileByPath(it) }
-            val safe = row.displayTitle.replace(Regex("[^\\p{L}\\p{N}._ -]"), "").take(60).trim().ifEmpty { row.id.take(8) }
+            val safe = row.displayTitle.replace(Regex("[^\\p{L}\\p{N}._ -]"), "").take(60).trim().ifEmpty { row.summary.nativeId.take(8) }
             val target = FileChooserFactory.getInstance().createSaveFileDialog(descriptor, project).save(base, "$safe.md") ?: return
             ApplicationManager.getApplication().executeOnPooledThread {
-                val t = Files.newBufferedReader(file).useLines { TranscriptParser.parse(row.id, it) }
+                val t = if (row.summary.isCodex) {
+                    Files.newInputStream(file, java.nio.file.LinkOption.NOFOLLOW_LINKS).bufferedReader().useLines {
+                        CodexParser.parse(row.id, it).copy(summary = row.summary)
+                    }
+                } else Files.newBufferedReader(file).useLines { TranscriptParser.parse(row.id, it) }
                 val md = MarkdownExport.export(t, row.meta.alias)
                 Files.writeString(target.file.toPath(), md)
                 val vf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.file.toPath())
@@ -551,6 +604,8 @@ object SessionActions {
     ) {
         override fun getActionUpdateThread() = ActionUpdateThread.BGT
         override fun update(e: AnActionEvent) {
+            e.presentation.isEnabledAndVisible = CcSettings.get().claudeEnabled
+            if (!e.presentation.isVisible) return
             val installed = e.project?.let { HookInstaller.isInstalled(CcData.pathsFor(it)) } ?: HookInstaller.isInstalled(CcData.paths)
             e.presentation.setTexts(
                 if (installed) "cc.action.liveStatus.on" else "cc.action.liveStatus.enable",
