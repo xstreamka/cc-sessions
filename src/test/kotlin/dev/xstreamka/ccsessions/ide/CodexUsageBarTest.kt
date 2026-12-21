@@ -10,6 +10,7 @@ import org.junit.Rule
 import org.junit.Test
 import java.awt.Component
 import java.awt.Container
+import java.awt.image.BufferedImage
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -56,6 +57,64 @@ class CodexUsageBarTest {
         assertFalse(bar.text().contains("48 %"))
         assertFalse(bar.text().contains("сброс"))
         assertFalse(bar.text().contains("demo"))
+    }
+
+    @Test fun meterShowsRemainingShareAndClearsOnExpiry() = onEdt {
+        val bar = CodexUsageBar {}
+        fun meter(remaining: Int, reset: Instant? = null): BufferedImage {
+            bar.render(CodexUsage(limits = listOf(CodexLimit(300, remaining, reset))))
+            val label = all(bar).filterIsInstance<JLabel>().single()
+            val icon = requireNotNull(label.icon)
+            assertTrue(icon.iconWidth > 3 * icon.iconHeight)
+            val image = BufferedImage(icon.iconWidth, icon.iconHeight, BufferedImage.TYPE_INT_ARGB)
+            val graphics = image.createGraphics()
+            try {
+                icon.paintIcon(label, graphics, 0, 0)
+            } finally {
+                graphics.dispose()
+            }
+            return image
+        }
+        fun BufferedImage.sample(percent: Int) = getRGB(width * percent / 100, height / 2)
+
+        val half = meter(50)
+        val track = half.sample(75)
+        assertEquals(CcIcons.READY.rgb, half.sample(25))
+        assertNotEquals(CcIcons.READY.rgb, track)
+        assertEquals(CcIcons.READY.rgb, meter(100).sample(75))
+        val low = meter(20)
+        assertEquals(CcIcons.WAITING.rgb, low.sample(10))
+        assertEquals(track, low.sample(30))
+        assertNotEquals(track, meter(0).sample(50))
+        assertEquals(track, meter(100, Instant.EPOCH).sample(25))
+    }
+
+    @Test fun accountAndPeriodsShareOneRowWhenSpacePermits() = onEdt {
+        val bar = CodexUsageBar {}
+        val reset = Instant.now().plusSeconds(3600)
+        bar.render(CodexUsage(CodexAccount("demo@example.invalid", "Plus"),
+            listOf(CodexLimit(300, 72, reset), CodexLimit(10080, 48, reset))))
+        val labels = all(bar).filterIsInstance<JLabel>()
+        val (account, plan, first, time, week) = labels
+        assertTrue(plan.font.isBold)
+        assertNotEquals(first.foreground, time.foreground)
+
+        val wide = bar.preferredSize
+        fun layout(width: Int) {
+            bar.setSize(width, wide.height * 4)
+            all(bar).filterIsInstance<Container>().forEach { it.doLayout() }
+        }
+        fun JLabel.rect() = SwingUtilities.convertRectangle(parent, bounds, bar)
+        fun oneRow() = labels.all { account.rect().centerY in it.rect().minY..it.rect().maxY }
+
+        layout(wide.width + 20)
+        assertTrue(oneRow())
+        val planGap = plan.rect().x + plan.insets.left - account.rect().maxX
+        assertTrue(first.rect().x - plan.rect().maxX > planGap)
+        layout(week.rect().x)
+        assertTrue(week.rect().y >= first.rect().maxY)
+        layout(wide.width + 20)
+        assertTrue(oneRow())
     }
 
     @Test fun accountIsPlainText() = onEdt {

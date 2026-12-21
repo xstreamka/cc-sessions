@@ -80,6 +80,7 @@ internal object ChatHtml {
             val item = iterator.previous()
             val row = cache?.get(index)?.takeIf { it.item == item } ?: Row(item, when (item) {
                 is ChatItem.Message -> message(item, plain)
+                is ChatItem.Notice -> notice(item, plain)
                 is ChatItem.Tool -> tool(item, plain)
             })
             if (rows.isNotEmpty() && (rows.size >= MAX_ITEMS || row.body.length > remaining)) {
@@ -91,6 +92,42 @@ internal object ChatHtml {
             remaining -= row.body.length
         }
         return Page(rows, language, plain)
+    }
+
+    private val marketplace = Regex("""^(?:Warning: )?Codex could not update marketplace `?([a-zA-Z0-9._-]{1,120})`?:""")
+
+    private fun notice(item: ChatItem.Notice, plain: Boolean): String {
+        val level = item.severity.name.lowercase()
+        val label = I18n.msg("chat.notice.$level")
+        val title = clip(item.title, MAX_OUTPUT)
+        val description = item.description?.let { clip(it, MAX_OUTPUT) }
+        val original = listOfNotNull(title, description).joinToString("\n\n")
+        if (plain) return "$label\n$original"
+
+        val catalog = marketplace.find(title)?.groupValues?.get(1)
+        val first = title.substringBefore('\n').removePrefix("Warning: ").trim()
+        val summary = when {
+            catalog != null && title.contains("timed out", ignoreCase = true) ->
+                I18n.msg("chat.notice.marketplaceTimeout", catalog)
+            catalog != null -> I18n.msg("chat.notice.marketplace", catalog)
+            first.length > 180 -> first.take(first.boundary(177)).trimEnd() + "…"
+            else -> first
+        }
+        val details = if (title != summary) original else description
+        val icon = when (item.severity) {
+            ChatSeverity.WARNING -> """<path d="M12 3 2 21h20L12 3Z"/><path d="M12 9v5m0 3v.2"/>"""
+            ChatSeverity.ERROR -> """<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>"""
+            ChatSeverity.INFO -> """<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.2"/>"""
+        }
+        return buildString {
+            append("""<aside class="notice $level" role="note"><svg aria-hidden="true" viewBox="0 0 24 24">$icon</svg><div>""")
+            append("<strong>${esc(label)}</strong><div class=\"notice-text\">${esc(summary)}</div>")
+            if (details != null) {
+                append("<details><summary>${esc(I18n.msg("chat.notice.details"))}</summary>")
+                append("<pre>${esc(details)}</pre></details>")
+            }
+            append("</div></aside>")
+        }
     }
 
     private fun message(item: ChatItem.Message, plain: Boolean): String {

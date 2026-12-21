@@ -113,7 +113,9 @@ internal class CodexChatFile(
     private var approval: String? = null
     @Volatile private var caption: String? = null
 
-    val session = CodexChatSession(pool, ::startAdapter, source?.nativeId, fork, ::scheduleRender)
+    val session = CodexChatSession(
+        pool, ::startAdapter, source?.nativeId, fork, service<CodexChatPreferences>(), ::scheduleRender,
+    )
     val sessionId: String? get() = session.sessionId?.let(CodexIds::key)
 
     init { isWritable = false }

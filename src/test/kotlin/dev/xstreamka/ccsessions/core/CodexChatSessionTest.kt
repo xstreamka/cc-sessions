@@ -28,6 +28,7 @@ class CodexChatSessionTest {
         chat.start()
         val init = fake.read("initialize")
         assertEquals(1L, init.obj("params")!!.long("protocolVersion"))
+        assertNotNull(init.obj("params")!!.obj("clientCapabilities")!!.obj("session")!!.obj("notices"))
         fake.reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":$images},"sessionCapabilities":{"fork":{}}}}""")
     }
 
@@ -266,6 +267,82 @@ class CodexChatSessionTest {
         until { chat.state().phase == ChatPhase.READY }
     }
 
+    private class Choices : ChatChoiceStore {
+        private val saved = mutableMapOf<String, ChatChoices>()
+        override fun read(id: String) = saved[id] ?: ChatChoices()
+        override fun update(id: String, change: (ChatChoices) -> ChatChoices) {
+            saved[id] = change(read(id))
+        }
+    }
+
+    private fun connectWithChoices(agent: Agent, store: ChatChoiceStore, original: String?): JsonObject {
+        chat = CodexChatSession(pool, { ChatLaunch(agent, "/mock") }, original, false, store) {}
+        chat.start()
+        agent.reply(agent.read("initialize"), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""")
+        return agent.read(if (original == null) "session/new" else "session/load")
+    }
+
+    private fun selections(model: String, effort: String, speed: String) = """{"sessionId":"$id","configOptions":[
+        {"id":"model","type":"select","currentValue":"$model","options":[{"value":"a"},{"value":"b"}]},
+        {"id":"reasoning_effort","type":"select","currentValue":"$effort","options":[{"value":"high"},{"value":"xhigh"}]},
+        {"id":"fast-mode","type":"select","currentValue":"$speed","options":[{"value":"off"},{"value":"fast"}]}
+    ]}""".lineSequence().joinToString("")
+
+    @Test fun reloadAppliesConfirmedChoicesEvenBeforeTheFirstPrompt() {
+        val store = Choices()
+        val create = connectWithChoices(fake, store, null)
+        assertFalse(create.obj("params")!!.has("configOptions"))
+        fake.reply(create, selections("a", "xhigh", "fast"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals(ChatChoices(), store.read(id))
+
+        fun set(key: String, value: String, result: String) {
+            chat.configure(key, value)
+            fake.reply(fake.read("session/set_config_option"), result)
+            until { chat.state().phase == ChatPhase.READY }
+        }
+        set("reasoning_effort", "high", selections("a", "high", "fast"))
+        assertEquals(ChatChoices(effort = "high"), store.read(id))
+        set("fast-mode", "off", selections("a", "high", "off"))
+        set("model", "b", selections("b", "high", "off"))
+        chat.close()
+
+        val next = Agent()
+        val load = connectWithChoices(next, store, id)
+        val options = load.obj("params")!!.arr("configOptions")!!.map {
+            it.asJsonObject.str("configId") to it.asJsonObject.str("value")
+        }
+        assertEquals(listOf("model" to "b", "reasoning_effort" to "high", "fast-mode" to "off"), options)
+        next.reply(load, selections("b", "high", "off"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals("high", chat.state().config.effort?.current)
+        assertEquals("off", chat.state().config.speed?.current)
+    }
+
+    @Test fun rejectedChoicesAndOtherSessionsDoNotOverwritePreferences() {
+        val store = Choices()
+        store.update(id) { ChatChoices(effort = "high") }
+        val load = connectWithChoices(fake, store, id)
+        val initial = load.obj("params")!!.arr("configOptions")!!.single().asJsonObject
+        assertEquals("reasoning_effort", initial.str("configId"))
+        assertEquals("high", initial.str("value"))
+        // Недоступный выбор не мешает загрузке, показываем реальный ответ адаптера.
+        fake.reply(load, selections("a", "xhigh", "off"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals("xhigh", chat.state().config.effort?.current)
+        chat.configure("fast-mode", "fast")
+        val request = fake.read("session/set_config_option")
+        fake.write("""{"jsonrpc":"2.0","id":${request.get("id")},"error":{"code":-32602,"message":"unsupported"}}""")
+        until { chat.state().phase == ChatPhase.READY }
+        chat.configure("model", "b")
+        fake.reply(fake.read("session/set_config_option"), selections("a", "xhigh", "off"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals(ChatChoices(effort = "high"), store.read(id))
+        chat.close()
+        val other = connectWithChoices(Agent(), store, id.dropLast(1) + "6")
+        assertFalse(other.obj("params")!!.has("configOptions"))
+    }
+
     @Test fun configUsesOnlyOptionsReportedByAdapter() {
         start(id)
         val load = fake.read("session/load")
@@ -281,6 +358,45 @@ class CodexChatSessionTest {
         fake.reply(change, options("b"))
         until { chat.state().phase == ChatPhase.READY }
         assertEquals("b", chat.state().config.model?.current)
+    }
+
+    @Test fun fastModeOnlySendsFastAndOffAndFollowsServerChanges() {
+        start(id)
+        fun speed(value: String) = """{"id":"fast-mode","type":"select","category":"speed","currentValue":"$value","options":[{"value":"off","name":"Standard"},{"value":"fast","name":"Fast"},{"value":"ultrafast","name":"Ultra Fast"}]}"""
+        fake.reply(fake.read("session/load"), """{"configOptions":[${speed("off")}]}""")
+        until { chat.state().phase == ChatPhase.READY }
+
+        fun change(from: String, to: String) {
+            chat.configure("fast-mode", to)
+            assertEquals(ChatPhase.CONFIGURING, chat.state().phase)
+            assertEquals(from, chat.state().config.speed?.current)
+            val request = fake.read("session/set_config_option")
+            val params = request.obj("params")!!
+            assertEquals(id, params.str("sessionId"))
+            assertEquals("fast-mode", params.str("configId"))
+            assertEquals(to, params.str("value"))
+            fake.reply(request, """{"configOptions":[${speed(to)}]}""")
+            until { chat.state().phase == ChatPhase.READY }
+            assertEquals(to, chat.state().config.speed?.current)
+        }
+
+        chat.configure("fast-mode", "ultrafast")
+        chat.configure("fast-mode", "off")
+        assertEquals(ChatPhase.READY, chat.state().phase)
+        change("off", "fast")
+        change("fast", "off")
+
+        val model = """{"id":"model","type":"select","currentValue":"a","options":[{"value":"a"},{"value":"b"}]}"""
+        push("session/update", """{"sessionId":"$id","update":{"sessionUpdate":"config_option_update","configOptions":[$model,${speed("fast")}]}}""")
+        until { chat.state().config.speed?.current == "fast" }
+        chat.configure("model", "b")
+        val request = fake.read("session/set_config_option")
+        assertEquals("model", request.obj("params")!!.str("configId"))
+        fake.reply(request, """{"configOptions":[{"id":"model","type":"select","currentValue":"b","options":[{"value":"b"}]}]}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertNull(chat.state().config.speed)
+        chat.configure("fast-mode", "off")
+        assertEquals(ChatPhase.READY, chat.state().phase)
     }
 
     private fun startWithUsage() {

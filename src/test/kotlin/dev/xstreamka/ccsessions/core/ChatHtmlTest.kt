@@ -7,6 +7,22 @@ import org.junit.Test
 class ChatHtmlTest {
     private fun html(vararg items: ChatItem) = ChatHtml.render(items.toList()).text()
 
+    @Test fun noticesKeepTechnicalDetailsAndEscapeUntrustedText() {
+        val warning = ChatItem.Notice(ChatSeverity.WARNING,
+            "Warning: Codex could not update marketplace `demo`: timed out after 30s\nfatal: <img src=x>")
+        val body = html(warning)
+        assertTrue(I18n.msg("chat.notice.marketplaceTimeout", "demo") in body)
+        assertTrue("notice warning" in body && "demo" in body && "<details" in body)
+        assertTrue("timed out after 30s" in body && "&lt;img src=x&gt;" in body)
+        assertFalse("<img " in body || "<article class=\"assistant\"" in body)
+        assertTrue(warning.title in ChatHtml.render(listOf(warning), plain = true).text())
+        val error = html(ChatItem.Notice(ChatSeverity.ERROR, "<fail>", "</pre><script>bad</script>"))
+        assertTrue("notice error" in error && "&lt;fail&gt;" in error)
+        assertFalse("<script>" in error)
+        assertTrue("notice info" in html(ChatItem.Notice(ChatSeverity.INFO, "ok")))
+        assertFalse("notice warning" in html(ChatItem.Message(true, "Warning: text")))
+    }
+
     @Test fun resolvesOnlyVisibleUserImageButtonsOnThisPage() {
         val first = ChatThumbnail(byteArrayOf(1))
         val second = ChatThumbnail(byteArrayOf(2))

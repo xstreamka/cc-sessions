@@ -27,6 +27,7 @@ import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import java.awt.image.BufferedImage
 import javax.swing.JButton
+import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JTextArea
 import javax.swing.SwingUtilities
@@ -234,6 +235,45 @@ class CodexChatPanelTest {
         val legacy = CcOpenTabs.S().also { it.sessions.add(first) }
         restored.loadState(legacy)
         assertFalse(restored.isChat(first))
+    }
+
+    @Test fun fastModeFollowsAdapterAndDoesNotChangeTheDraft() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val changes = mutableListOf<String>()
+        val panel = CodexChatPanel({ _, _ -> true }, {}, { id, value -> changes.add("$id=$value") }, { _, _ -> }, {}, {})
+        try {
+            val speed = ChatSelector("fast-mode", "off", listOf(ChatOption("off", "Standard"), ChatOption("fast", "Fast")))
+            val standard = ChatState(phase = ChatPhase.READY, config = ChatConfig(speed = speed))
+            val fast = standard.copy(config = ChatConfig(speed = speed.copy(current = "fast")))
+            val unavailable = standard.copy(config = ChatConfig())
+            val input = panel.preferredFocus as JTextArea
+            val toggle = all(panel).filterIsInstance<JCheckBox>().single { it.text == "Fast" }
+            input.text = "draft"
+            panel.render(unavailable)
+            assertFalse(toggle.isVisible)
+            panel.render(standard)
+            assertTrue(toggle.isVisible && toggle.isEnabled && !toggle.isSelected)
+            toggle.doClick(0)
+            toggle.doClick(0)
+            assertFalse(toggle.isEnabled)
+            assertEquals(listOf("fast-mode=fast"), changes)
+            panel.render(standard.copy(phase = ChatPhase.CONFIGURING))
+            panel.render(standard.copy(error = "rejected"))
+            assertTrue(toggle.isEnabled && !toggle.isSelected)
+            panel.render(fast.copy(phase = ChatPhase.RUNNING))
+            assertTrue(toggle.isSelected && !toggle.isEnabled)
+            panel.render(fast)
+            toggle.doClick(0)
+            panel.render(standard)
+            assertFalse(toggle.isSelected)
+            panel.render(unavailable)
+            assertFalse(toggle.isVisible)
+            assertEquals(listOf("fast-mode=fast", "fast-mode=off"), changes)
+            assertEquals("draft", input.text)
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
     }
 
     @Test fun modelChangesAreExplicit() = SwingUtilities.invokeAndWait {

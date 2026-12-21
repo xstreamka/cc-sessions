@@ -60,9 +60,10 @@ internal class AcpConversation {
 
     /** Адаптер отклонил запрос ещё до ответа. Не оставляем в истории неотправленные картинки. */
     fun rejectImages(first: ChatThumbnail): Boolean {
-        val message = history.lastOrNull() as? ChatItem.Message ?: return false
+        // Служебное уведомление ещё не означает, что адаптер принял запрос.
+        val index = history.indexOfLast { it !is ChatItem.Notice }
+        val message = history.getOrNull(index) as? ChatItem.Message ?: return false
         if (!message.user || message.images.firstOrNull() !== first) return false
-        val index = history.lastIndex
         // Эти же объекты возвращаются в черновик. Исключаем их из очереди без сброса.
         originals.removeAll(message.images)
         echo = null
@@ -80,6 +81,16 @@ internal class AcpConversation {
         when (update.string("sessionUpdate")) {
             "user_message_chunk" -> message(update, true, thumbnail)
             "agent_message_chunk" -> message(update, false)
+            "notice" -> {
+                if (!update.visibleToUser()) return
+                val title = update.nonBlank("title") ?: return
+                val severity = when (update.string("severity")) {
+                    "warning" -> ChatSeverity.WARNING
+                    "error" -> ChatSeverity.ERROR
+                    else -> ChatSeverity.INFO
+                }
+                notice(ChatItem.Notice(severity, title, update.nonBlank("description")))
+            }
             "tool_call", "tool_call_update" -> tool(update)
             "config_option_update" -> configure(update)
             "session_info_update" -> {
@@ -87,6 +98,11 @@ internal class AcpConversation {
                 else update.string("title")?.let { currentTitle = it.takeIf(String::isNotBlank) }
             }
         }
+    }
+
+    private fun notice(item: ChatItem.Notice) {
+        anonymousRole = null
+        history.add(item)
     }
 
     private fun message(update: JsonObject, user: Boolean, thumbnail: ChatThumbnail? = null) {
@@ -97,6 +113,12 @@ internal class AcpConversation {
         } else null
         val text = if (image != null) "" else content.visibleText()?.takeIf(String::isNotEmpty) ?: return
         val id = update.nonBlank("messageId")
+        // В старом формате адаптер присылает предупреждение целиком без messageId.
+        if (!user && id == null && text.endsWith("\n\n") &&
+            (text.startsWith("Warning: ") || text.startsWith("Config warning: "))) {
+            notice(ChatItem.Notice(ChatSeverity.WARNING, text.trimEnd()))
+            return
+        }
         // Адаптер может прислать часть вложений уже после начала ответа.
         if (id != null && image != null && delayedImages?.accept(id, text, image) == true) return
         val pending = echo
@@ -110,6 +132,7 @@ internal class AcpConversation {
 
     // ACP может вернуть только часть вложений или прислать их раньше текста.
     private inner class Echo(val text: String, sent: List<ChatThumbnail>) {
+        val index = history.lastIndex
         val count = sent.size
         private val expected = sent.take(MAX_IMAGES)
         private var available = remainingOriginalBytes()
@@ -158,7 +181,7 @@ internal class AcpConversation {
         } else {
             pending.images.clear()
             pending.id?.let {
-                messages[true to it] = history.lastIndex
+                messages[true to it] = pending.index
                 if (pending.received < pending.count) delayedImages = pending
             }
         }
@@ -217,22 +240,29 @@ internal class AcpConversation {
     }
 
     fun configure(result: JsonObject) {
-        // Ответы и уведомления содержат полный список. У новой модели может не быть настройки усилия.
+        // Ответы и уведомления содержат полный список. У новой модели могут исчезнуть настройки усилия и скорости.
         val options = result.arr("configOptions") ?: return
         var model: ChatSelector? = null
         var effort: ChatSelector? = null
+        var speed: ChatSelector? = null
         for (element in options) {
             if (!element.isJsonObject) continue
             val option = element.asJsonObject
             if (option.string("type") != "select") continue
             val id = option.nonBlank("id") ?: continue
             if (id == "mode") continue
+            if (id == "fast-mode") {
+                val selector = option.selector(id) ?: continue
+                val values = selector.options.map { it.value }
+                if (selector.current in values && "fast" in values && "off" in values) speed = selector
+                continue
+            }
             when (option.nonBlank("category") ?: id) {
                 "model" -> model = option.selector(id) ?: model
                 "thought_level", "reasoning_effort", "effort" -> effort = option.selector(id) ?: effort
             }
         }
-        currentConfig = ChatConfig(model, effort)
+        currentConfig = ChatConfig(model, effort, speed)
     }
 
     private fun JsonObject.selector(id: String): ChatSelector? {

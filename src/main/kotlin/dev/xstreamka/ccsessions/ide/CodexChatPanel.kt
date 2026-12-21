@@ -5,10 +5,12 @@ import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.panels.VerticalLayout
+import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.WrapLayout
 import dev.xstreamka.ccsessions.core.ChatImage
@@ -22,10 +24,14 @@ import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Graphics
+import java.awt.Graphics2D
+import java.awt.RenderingHints
 import java.awt.Point
 import java.awt.event.ActionEvent
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
+import java.awt.event.FocusAdapter
+import java.awt.event.FocusEvent
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
@@ -57,13 +63,21 @@ internal class CodexChatPanel(
 ) : JPanel(BorderLayout()), Disposable {
     private val history = CodexChatHistory()
     private val accountBar = CodexUsageBar(onRefreshUsage).apply { isVisible = false }
-    private val input = ChatInput().styled()
+    private val input = ChatInput().styled().apply {
+        rows = 2
+        font = JBFont.label()
+        border = JBUI.Borders.empty(5, 6)
+    }
     private val attachments = ChatAttachments(input, ::updateControls)
     val preferredFocus: JComponent get() = input
 
     private val status = JBLabel(CcBundle.message("chat.panel.connecting"))
     private val model = Selector(CcBundle.message("chat.panel.model"))
     private val effort = Selector(CcBundle.message("chat.panel.effort"))
+    private val fast = JBCheckBox(CcBundle.message("chat.panel.fast")).apply {
+        isVisible = false
+        toolTipText = CcBundle.message("chat.panel.fast.hint")
+    }
     private val send = JButton(CcBundle.message("chat.panel.send"))
     private val stop = JButton(CcBundle.message("chat.panel.stop")).apply { isVisible = false }
     private val restore = JButton(CcBundle.message("chat.image.restore"))
@@ -80,7 +94,12 @@ internal class CodexChatPanel(
             height = minOf(height, JBUI.scale(148))
         }
     }
-    private val notice = JPanel(BorderLayout()).apply {
+    private val noticeTitle = JBLabel().apply { font = JBFont.label().asBold() }
+    private val notice = JPanel(BorderLayout(0, JBUI.scale(4))).apply {
+        border = JBUI.Borders.empty(3, 5, 4, 5)
+        detailsScroll.border = JBUI.Borders.empty()
+        details.font = JBFont.label()
+        add(noticeTitle, BorderLayout.NORTH)
         add(detailsScroll, BorderLayout.CENTER)
         add(actionScroll, BorderLayout.SOUTH)
         isVisible = false
@@ -100,20 +119,56 @@ internal class CodexChatPanel(
         add(accountBar, BorderLayout.NORTH)
         add(history, BorderLayout.CENTER)
         val toolbar = JPanel(BorderLayout(JBUI.scale(4), 0)).apply {
-            add(wrappingRow().apply { add(model); add(effort); add(status) }, BorderLayout.CENTER)
+            isOpaque = false
+            add(wrappingRow().apply {
+                isOpaque = false
+                (layout as FlowLayout).hgap = JBUI.scale(6)
+                add(model)
+                add(effort)
+                add(fast)
+                add(status)
+            }, BorderLayout.CENTER)
             add(JPanel(FlowLayout(FlowLayout.RIGHT, 0, JBUI.scale(3))).apply {
+                isOpaque = false
                 add(send)
                 add(stop)
             }, BorderLayout.EAST)
         }
-        add(JPanel(VerticalLayout(5)).apply {
-            border = JBUI.Borders.compound(JBUI.Borders.customLineTop(JBColor.border()), JBUI.Borders.empty(8, 10, 5, 10))
-            add(notice)
+        val composer = object : JPanel(VerticalLayout(4)) {
+            override fun paintComponent(g: Graphics) {
+                val copy = g.create() as Graphics2D
+                try {
+                    copy.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    val arc = JBUI.scale(20)
+                    copy.color = input.background
+                    copy.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                    copy.color = if (input.hasFocus()) JBColor(0x3977D3, 0x5684C6) else JBColor.border()
+                    copy.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                } finally {
+                    copy.dispose()
+                }
+            }
+        }.apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(6, 8, 5, 10)
             add(attachments)
-            add(JBScrollPane(input))
+            add(JBScrollPane(input).apply { border = JBUI.Borders.empty() })
             add(toolbar)
+        }
+        input.addFocusListener(object : FocusAdapter() {
+            override fun focusGained(e: FocusEvent) = composer.repaint()
+            override fun focusLost(e: FocusEvent) = composer.repaint()
+        })
+        add(JPanel(VerticalLayout(5)).apply {
+            border = JBUI.Borders.empty(4, 12, 10, 12)
+            add(notice)
+            add(composer)
         }, BorderLayout.SOUTH)
 
+        status.font = JBFont.small()
+        status.border = JBUI.Borders.emptyLeft(8)
+        fast.isOpaque = false
+        send.toolTipText = CcBundle.message("chat.panel.keys")
         input.emptyText.text = CcBundle.message("chat.panel.prompt")
         input.toolTipText = CcBundle.message("chat.panel.keys")
         input.accessibleContext.accessibleName = input.emptyText.text
@@ -124,6 +179,8 @@ internal class CodexChatPanel(
         })
         input.document.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
+                val rows = input.lineCount.coerceIn(2, 6)
+                if (input.rows != rows) input.rows = rows
                 send.isEnabled = canSend
                 restore.isEnabled = canRestore
             }
@@ -134,6 +191,14 @@ internal class CodexChatPanel(
                 showNotice()
                 input.requestFocusInWindow()
             }
+        }
+        fast.addActionListener {
+            val speed = state.config.speed ?: return@addActionListener
+            if (!ready) return@addActionListener
+            val next = if (fast.isSelected) "fast" else "off"
+            // Состояние галочки определяет ответ адаптера, в том числе при отказе.
+            fast.isSelected = speed.current == "fast"
+            request { onConfigure(speed.id, next) }
         }
         send.addActionListener { submit() }
         stop.addActionListener { request(onStop) }
@@ -168,6 +233,8 @@ internal class CodexChatPanel(
             old.phase != state.phase || state.phase == ChatPhase.FAILED) showNotice()
         model.sync(state.config.model)
         effort.sync(state.config.effort)
+        fast.isVisible = state.config.speed != null
+        fast.isSelected = state.config.speed?.current == "fast"
         status.text = when {
             state.phase == ChatPhase.FAILED -> CcBundle.message("chat.panel.failed")
             state.phase == ChatPhase.STOPPING -> CcBundle.message("chat.panel.stopping")
@@ -177,8 +244,14 @@ internal class CodexChatPanel(
             state.phase == ChatPhase.CONFIGURING -> CcBundle.message("chat.panel.configuring")
             else -> CcBundle.message("chat.panel.ready")
         }
+        status.icon = DotIcon(when {
+            state.phase == ChatPhase.FAILED -> CcIcons.ERROR
+            state.permission != null -> CcIcons.WAITING
+            state.phase == ChatPhase.READY -> CcIcons.READY
+            else -> CcIcons.WORKING
+        })
         status.foreground = if (state.phase == ChatPhase.FAILED) JBUI.CurrentTheme.Label.errorForeground()
-            else JBUI.CurrentTheme.Label.foreground()
+            else JBColor(0x575F6C, 0xB4BAC5)
         stop.isVisible = state.phase == ChatPhase.RUNNING || state.phase == ChatPhase.STOPPING
         send.isVisible = !stop.isVisible
         updateControls()
@@ -199,6 +272,7 @@ internal class CodexChatPanel(
         send.isEnabled = canSend
         model.isEnabled = ready
         effort.isEnabled = ready
+        fast.isEnabled = ready && fast.isVisible
         stop.isEnabled = !disposed && !pending && state.phase == ChatPhase.RUNNING
         if (state.permission != null && state.phase != ChatPhase.FAILED) {
             val enabled = !disposed && !pending && !answered && state.phase != ChatPhase.STOPPING
@@ -238,6 +312,9 @@ internal class CodexChatPanel(
         val failed = state.phase == ChatPhase.FAILED
         val permission = state.permission?.takeUnless { failed }
         actions.removeAll()
+        noticeTitle.text = CcBundle.message(if (permission != null) "chat.panel.permission" else "chat.notice.error")
+        noticeTitle.foreground = if (permission != null) JBColor(0x945305, 0xF2B861) else JBUI.CurrentTheme.Label.errorForeground()
+        noticeTitle.isVisible = permission != null || state.error != null
         details.rows = if (permission == null) 2 else 4
         details.text = if (permission == null) state.error.orEmpty()
             else listOf(permission.title, permission.detail).filter { it.isNotBlank() }.joinToString("\n\n")

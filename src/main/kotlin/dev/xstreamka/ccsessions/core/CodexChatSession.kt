@@ -18,6 +18,7 @@ internal class CodexChatSession(
     private val launch: () -> ChatLaunch,
     private val original: String?,
     private val fork: Boolean,
+    private val choices: ChatChoiceStore? = null,
     private val changed: () -> Unit,
 ) : AutoCloseable {
     init { require(original == null || CodexIds.validUuid(original)) }
@@ -94,7 +95,9 @@ internal class CodexChatSession(
     private fun connect(acp: AcpClient, cwd: String, attempt: Long) {
         val init = JsonObject().apply {
             addProperty("protocolVersion", 1)
-            add("clientCapabilities", JsonObject())
+            add("clientCapabilities", JsonObject().apply {
+                add("session", JsonObject().apply { add("notices", JsonObject()) })
+            })
             add("clientInfo", JsonObject().apply {
                 addProperty("name", "cc-sessions")
                 addProperty("title", "CC Sessions")
@@ -113,7 +116,23 @@ internal class CodexChatSession(
             usage?.refresh()
         }
         fun load(id: String) {
-            setup(acp.request("session/load", params(id)), attempt, ::ready)
+            val request = params(id)
+            choices?.read(id)?.let { saved ->
+                // ACP применяет параметры по порядку. Модель определяет доступные усилия и скорость.
+                val options = JsonArray()
+                fun option(key: String, value: String?) {
+                    if (value == null) return
+                    options.add(JsonObject().apply {
+                        addProperty("configId", key)
+                        addProperty("value", value)
+                    })
+                }
+                option("model", saved.model)
+                option("reasoning_effort", saved.effort)
+                option("fast-mode", saved.speed)
+                if (options.size() > 0) request.add("configOptions", options)
+            }
+            setup(acp.request("session/load", request), attempt, ::ready)
         }
         setup(acp.request("initialize", init), attempt) { hello ->
             check(hello.long("protocolVersion") == 1L) { I18n.msg("chat.protocol") }
@@ -215,7 +234,8 @@ internal class CodexChatSession(
         val acp = client ?: return
         if (!canSubmit()) return
         val config = conversation.config
-        val selector = listOfNotNull(config.model, config.effort).find { it.id == id } ?: return
+        val selector = listOfNotNull(config.model, config.effort, config.speed).find { it.id == id } ?: return
+        if (selector == config.speed && value != "fast" && value != "off") return
         if (value == selector.current || selector.options.none { it.value == value }) return
         val attempt = generation
         phase = ChatPhase.CONFIGURING
@@ -224,7 +244,20 @@ internal class CodexChatSession(
         val params = sessionParams().apply { addProperty("configId", id); addProperty("value", value) }
         acp.request("session/set_config_option", params).whenComplete { result, ex ->
             current(attempt) {
-                if (ex == null) conversation.configure(result) else error = reason(ex)
+                if (ex == null) {
+                    conversation.configure(result)
+                    // Не запоминаем значения из профиля и неподтверждённый выбор из интерфейса.
+                    val confirmed = conversation.config
+                    val key = checkNotNull(sessionId)
+                    when {
+                        selector === config.model && confirmed.model?.current == value ->
+                            choices?.update(key) { it.copy(model = value) }
+                        selector === config.effort && confirmed.effort?.current == value ->
+                            choices?.update(key) { it.copy(effort = value) }
+                        selector === config.speed && confirmed.speed?.current == value ->
+                            choices?.update(key) { it.copy(speed = value) }
+                    }
+                } else error = reason(ex)
                 phase = ChatPhase.READY
                 changed()
             }

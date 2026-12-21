@@ -2,6 +2,7 @@ package dev.xstreamka.ccsessions.ide
 
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.service
 import com.intellij.openapi.components.serviceIfCreated
 import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
@@ -10,6 +11,7 @@ import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.util.concurrency.AppExecutorUtil
+import dev.xstreamka.ccsessions.core.CodexIds
 import dev.xstreamka.ccsessions.core.I18n
 import dev.xstreamka.ccsessions.core.LiveState
 import dev.xstreamka.ccsessions.core.SessionMeta
@@ -65,6 +67,7 @@ internal object CodexSessionDeletion {
                 if (project.isDisposed) return@execute
                 CodexCatalog.delete(row.summary)
                 deleted = true
+                service<CodexChatPreferences>().forget(CodexIds.native(id))
                 if (!CcData.meta.get(id).isEmpty) CcData.meta.update(id) { SessionMeta() }
             } catch (e: Exception) {
                 if (e is ControlFlowException || e is CancellationException) throw e

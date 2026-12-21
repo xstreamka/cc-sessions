@@ -30,6 +30,47 @@ class AcpConversationTest {
         })
     }
 
+    @Test fun noticesAreSeparateFromPromptsAndAnswers() {
+        chunk("agent", "Before")
+        update("""{"sessionUpdate":"notice","severity":"warning","title":"Cannot update","description":"timeout"}""")
+        chunk("agent", "After")
+        chunk("agent", "Warning: timeout\n\n")
+        chunk("agent", "Config warning: test\n\n")
+        chunk("agent", "Warning: normal reply", "named")
+        chunk("user", "Warning: prompt")
+        update("""{"sessionUpdate":"notice","severity":"error","title":"hidden","annotations":{"audience":["assistant"]}}""")
+        update("""{"sessionUpdate":"notice","severity":"error","title":"Failed"}""")
+        update("""{"sessionUpdate":"notice","severity":"new","title":"Update"}""")
+        assertEquals(listOf(
+            ChatItem.Message(false, "Before"),
+            ChatItem.Notice(ChatSeverity.WARNING, "Cannot update", "timeout"),
+            ChatItem.Message(false, "After"),
+            ChatItem.Notice(ChatSeverity.WARNING, "Warning: timeout"),
+            ChatItem.Notice(ChatSeverity.WARNING, "Config warning: test"),
+            ChatItem.Message(false, "Warning: normal reply"),
+            ChatItem.Message(true, "Warning: prompt"),
+            ChatItem.Notice(ChatSeverity.ERROR, "Failed"),
+            ChatItem.Notice(ChatSeverity.INFO, "Update"),
+        ), chat.items())
+    }
+
+    @Test fun streamedReplyStartingWithWarningRemainsOneMessage() {
+        chunk("agent", "Warning: ")
+        chunk("agent", "example")
+        assertEquals(listOf(ChatItem.Message(false, "Warning: example")), chat.items())
+    }
+
+    @Test fun noticeBetweenSubmissionAndEchoKeepsTheOriginalImageRow() {
+        val image = ChatThumbnail(byteArrayOf(1))
+        chat.userPrompt("caption", listOf(image))
+        update("""{"sessionUpdate":"notice","severity":"warning","title":"timeout"}""")
+        chunk("user", "caption", "echo")
+        image("echo", image)
+        assertEquals(2, chat.items().size)
+        assertTrue(chat.rejectImages(image))
+        assertTrue(chat.items().single() is ChatItem.Notice)
+    }
+
     private val thumb = ChatThumbnail(byteArrayOf(1, 2))
 
     private fun image(id: String? = null, preview: ChatThumbnail? = thumb) {
@@ -271,6 +312,44 @@ class AcpConversationTest {
                    {"group":"h","name":"H","options":[{"name":"Beta","value":"b"}]}]}"""
     private val mode = """{"type":"select","category":"mode","id":"mode","currentValue":"ask",
         "options":[{"name":"Ask","value":"ask"}]}"""
+
+    private val standard = """{"value":"off","name":"Standard"}"""
+    private val fast = """{"value":"fast","name":"Fast"}"""
+    private val ultra = """{"value":"ultrafast","name":"Ultra Fast"}"""
+
+    @Test
+    fun fastModeTracksTheReportedSelectionAndDisappearsWithTheOption() {
+        chat.configure(json("""{"configOptions":[$model,{"id":"fast-mode","type":"select","category":"speed",
+            "currentValue":"off","options":[$standard,$fast]}]}"""))
+        assertEquals(ChatSelector("fast-mode", "off", listOf(ChatOption("off", "Standard"), ChatOption("fast", "Fast"))),
+            chat.config.speed)
+        assertEquals("b", chat.config.model?.current)
+
+        update("""{"sessionUpdate":"config_option_update","configOptions":[{"id":"fast-mode","type":"select",
+            "currentValue":"ultrafast","options":[null,$standard,{"value":false},$fast,$ultra]}]}""")
+        assertEquals("ultrafast", chat.config.speed?.current)
+        assertEquals(listOf("off", "fast", "ultrafast"), chat.config.speed?.options?.map { it.value })
+
+        update("""{"sessionUpdate":"config_option_update","configOptions":[$model]}""")
+        assertNull(chat.config.speed)
+    }
+
+    @Test
+    fun fastModeRequiresTheExactSelectIdBothChoicesAndAListedCurrentValue() {
+        for (option in listOf(
+            """{"id":"other","type":"select","category":"speed","currentValue":"off","options":[$standard,$fast]}""",
+            """{"id":"fast-mode","type":"boolean","currentValue":"off","options":[$standard,$fast]}""",
+            """{"id":"fast-mode","type":"select","currentValue":"off","options":[$standard,$ultra]}""",
+            """{"id":"fast-mode","type":"select","currentValue":"fast","options":[$fast,$ultra]}""",
+            """{"id":"fast-mode","type":"select","currentValue":"ultrafast","options":[$standard,$fast]}""",
+            """{"id":"fast-mode","type":"select","currentValue":false,"options":[$standard,$fast]}""",
+            """{"id":"fast-mode","type":"select","currentValue":"off","options":{}}""",
+        )) {
+            chat.configure(json("""{"configOptions":[$model,$option]}"""))
+            assertNull(option, chat.config.speed)
+            assertEquals("b", chat.config.model?.current)
+        }
+    }
 
     @Test
     fun modelAndEffortComeFromFullSelectListsOnly() {

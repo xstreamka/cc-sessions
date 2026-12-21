@@ -6,24 +6,32 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.WrapLayout
 import dev.xstreamka.ccsessions.core.CodexUsage
 import dev.xstreamka.ccsessions.core.I18n
+import java.awt.AlphaComposite
 import java.awt.BorderLayout
+import java.awt.Component
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
+import java.awt.Graphics
+import java.awt.Graphics2D
+import java.awt.RenderingHints
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JLabel
 import javax.swing.JPanel
+import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.Timer
+import kotlin.math.roundToInt
 
 internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
-    private val details = JPanel(WrapLayout(FlowLayout.LEADING, JBUI.scale(8), JBUI.scale(2))).apply {
+    private val details = JPanel(WrapLayout(FlowLayout.LEADING, JBUI.scale(14), JBUI.scale(4))).apply {
         isOpaque = false
         addComponentListener(object : ComponentAdapter() {
             override fun componentResized(e: ComponentEvent) {
@@ -34,6 +42,7 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
     }
     private val refresh = JButton(AllIcons.Actions.Refresh).apply {
         border = JBUI.Borders.empty(3)
+        preferredSize = JBUI.size(24)
         isEnabled = false
         addActionListener { onRefresh() }
     }
@@ -41,7 +50,7 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
     private val expiry = Timer(0) { render(current) }.apply { isRepeats = false }
 
     init {
-        border = JBUI.Borders.compound(JBUI.Borders.customLineBottom(JBColor.border()), JBUI.Borders.empty(2, 2, 2, 8))
+        border = JBUI.Borders.compound(JBUI.Borders.customLineBottom(JBColor.border()), JBUI.Borders.empty(3, 0, 3, 8))
         add(details, BorderLayout.CENTER)
         add(JPanel(FlowLayout(FlowLayout.CENTER, 0, 0)).apply {
             isOpaque = false
@@ -67,9 +76,14 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
         refresh.accessibleContext.accessibleName = refresh.toolTipText
 
         details.removeAll()
-        usage.account?.identity?.takeIf { it.isNotBlank() }?.let { details.add(label(it, 180)) }
-        usage.account?.plan?.takeIf { it.isNotBlank() }?.let {
-            details.add(label(it, 100).apply { font = font.deriveFont(Font.BOLD) })
+        val identity = usage.account?.identity?.takeIf { it.isNotBlank() }?.let { label(it, 180) }
+        val plan = usage.account?.plan?.takeIf { it.isNotBlank() }?.let {
+            label(it, 100).apply { font = font.deriveFont(Font.BOLD) }
+        }
+        when {
+            identity != null && plan != null -> details.add(group(identity, plan, 5))
+            identity != null -> details.add(identity)
+            plan != null -> details.add(plan)
         }
 
         val now = Instant.now()
@@ -78,16 +92,15 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
             val period = period(limit.minutes)
             val text = if (expired) CcBundle.message("chat.usage.pending", period)
                 else CcBundle.message("chat.usage.remaining", period, limit.remaining.toString())
-            val color = when {
-                expired -> CcIcons.MUTED
-                limit.remaining == 0 -> CcIcons.ERROR
-                limit.remaining <= 20 -> CcIcons.WAITING
-                else -> CcIcons.READY
+            val summary = label(text).apply {
+                icon = RemainingIcon(if (expired) null else limit.remaining)
+                horizontalTextPosition = SwingConstants.LEADING
+                iconTextGap = JBUI.scale(5)
             }
-            val summary = label(text).apply { icon = DotIcon(color) }
             if (!expired && limit.resetsAt != null) {
                 val reset = CcBundle.message("chat.usage.reset", localTime(limit.resetsAt, now))
-                details.add(withReset(summary, label(reset)))
+                val time = label(reset).apply { foreground = JBColor(0x656B76, 0xA8ADBD) }
+                details.add(group(summary, time, 4))
             } else {
                 details.add(summary)
             }
@@ -114,13 +127,13 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
         expiry.start()
     }
 
-    // Переносим период целиком. Если он шире всей строки, размещаем сброс под остатком.
-    private fun withReset(summary: JLabel, reset: JLabel) = object : JPanel(FlowLayout(FlowLayout.LEADING, 0, 0)) {
+    // Переносим группу целиком, разделяем подписи только если им тесно даже на отдельной строке.
+    private fun group(primary: JLabel, secondary: JLabel, gap: Int) = object : JPanel(FlowLayout(FlowLayout.LEADING, 0, 0)) {
         init {
             isOpaque = false
-            reset.border = JBUI.Borders.emptyLeft(3)
-            add(summary)
-            add(reset)
+            secondary.border = JBUI.Borders.emptyLeft(gap)
+            add(primary)
+            add(secondary)
         }
 
         // WrapLayout берёт максимум из обоих размеров, а FlowLayout суммирует ширины даже при переносе.
@@ -130,9 +143,41 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
             val full = super.getPreferredSize()
             val available = details.width - 2 * (details.layout as FlowLayout).hgap
             if (available <= 0 || full.width <= available) return full
-            val first = summary.preferredSize
-            val second = reset.preferredSize
+            val first = primary.preferredSize
+            val second = secondary.preferredSize
             return Dimension(maxOf(first.width, second.width), first.height + second.height)
+        }
+    }
+
+    private class RemainingIcon(private val remaining: Int?) : Icon {
+        override fun getIconWidth() = JBUI.scale(28)
+        override fun getIconHeight() = JBUI.scale(5)
+
+        override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+            val graphics = g.create() as Graphics2D
+            try {
+                graphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                val height = iconHeight
+                // Нулевой остаток отмечаем красным фоном, не рисуя ложного заполнения.
+                if (remaining == 0) {
+                    graphics.color = CcIcons.ERROR
+                    graphics.composite = AlphaComposite.SrcOver.derive(0.35f)
+                } else {
+                    graphics.color = track
+                }
+                graphics.fillRoundRect(x, y, iconWidth, height, height, height)
+                if (remaining == null || remaining <= 0) return
+
+                val filled = (iconWidth * remaining / 100.0).roundToInt().coerceIn(1, iconWidth)
+                graphics.color = if (remaining <= 20) CcIcons.WAITING else CcIcons.READY
+                graphics.fillRoundRect(x, y, filled, height, height, height)
+            } finally {
+                graphics.dispose()
+            }
+        }
+
+        private companion object {
+            val track = JBColor(0xD5D8DE, 0x4C5058)
         }
     }
 
