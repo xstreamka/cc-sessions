@@ -40,6 +40,23 @@ class CodexUsageBarTest {
         }
     }
 
+    @Test fun resetCountdownIncludesLocalDateAndAdaptsToTheRemainingTime() = onEdt {
+        val reset = Instant.parse("2026-12-26T22:02:00Z")
+        val zone = ZoneId.of("Europe/Moscow")
+        fun remaining(minutes: Long) = usageReset(reset, reset.minusSeconds(minutes * 60), zone)
+        val date = reset.atZone(zone).format(DateTimeFormatter.ofPattern("d MMM, HH:mm", I18n.formatLocale()))
+        assertEquals("· сброс через 2 дн. 20 часов ($date)", remaining(68 * 60))
+        assertEquals("· сброс через 1 час 5 мин ($date)", remaining(65))
+        assertEquals("· сброс через 23 часа ($date)", remaining(23 * 60))
+        assertEquals("· сброс через 12 часов ($date)", remaining(12 * 60))
+        assertEquals("· сброс через 10 мин ($date)", remaining(10))
+        assertEquals("· сброс через 1 мин ($date)", usageReset(reset, reset.minusMillis(1), zone))
+        assertNull(remaining(0))
+        assertNull(remaining(-1))
+        I18n.localeProvider = { Locale.ENGLISH }
+        assertEquals("· resets in 2 d 20 h (Dec 27, 01:02)", remaining(68 * 60))
+    }
+
     @Test fun onlyReportedLimitsAndLocalReset() = onEdt {
         val bar = CodexUsageBar {}
         val reset = LocalDate.now().plusDays(2).atTime(14, 15).atZone(ZoneId.systemDefault())
@@ -48,7 +65,8 @@ class CodexUsageBarTest {
         val date = reset.format(DateTimeFormatter.ofPattern("d MMM, HH:mm", I18n.formatLocale()))
         assertTrue(bar.text().contains("demo@example.invalid"))
         assertTrue(bar.text().contains("Plus"))
-        assertTrue(bar.text().contains("Неделя · осталось 48 % · сброс $date"))
+        assertTrue(bar.text().contains("Неделя · осталось 48 % · сброс через "))
+        assertTrue(bar.text().contains("($date)"))
         assertFalse(bar.text().contains("5 ч"))
 
         bar.render(CodexUsage(limits = listOf(CodexLimit(300, 72, null), week.copy(resetsAt = Instant.EPOCH))))

@@ -21,6 +21,28 @@ class ChatHtmlTest {
 
     private fun command(status: String) = ChatItem.Tool("id", "Run", status, "out")
 
+    @Test fun claudeAuthorInBothHistoriesRespectsLocaleAndPageCache() {
+        val items = listOf(ChatItem.Message(true, "Hi"), ChatItem.Message(false, "Hello"))
+        for ((locale, user) in listOf(Locale.ROOT to "You", Locale.forLanguageTag("ru") to "Вы")) {
+            withLocale(locale) {
+                for (plain in listOf(false, true)) {
+                    val codex = ChatHtml.render(items, plain = plain)
+                    val claude = ChatHtml.render(items, codex, plain, agent = ChatAgent.CLAUDE)
+                    if (plain) {
+                        assertEquals("$user\nHi\n\nClaude\nHello", claude.text())
+                    } else {
+                        assertTrue("""<article class="user"><header>$user</header>""" in claude.text())
+                        assertTrue("""<article class="assistant"><header>Claude</header>""" in claude.text())
+                    }
+                    assertTrue("Claude" in claude.patch(codex))
+                    val next = ChatHtml.render(items, claude, plain, agent = ChatAgent.CLAUDE)
+                    assertSame(claude.rows[1], next.rows[1])
+                    assertTrue("Codex" in ChatHtml.render(items, next, plain).patch(next))
+                }
+            }
+        }
+    }
+
     @Test fun everyRunHasOneSummaryInHistoryOrderAcrossToggles() {
         val items = listOf(command("running"), command("completed"), ChatItem.Message(false, "reply"),
             command("completed"), ChatItem.Notice(ChatSeverity.INFO, "notice"), command("failed"))

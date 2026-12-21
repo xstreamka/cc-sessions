@@ -6,6 +6,8 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.Presentation
 import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.service
+import com.intellij.openapi.components.serviceIfCreated
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.fileChooser.FileChooserFactory
@@ -29,6 +31,7 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.openapi.diagnostic.thisLogger
 import dev.xstreamka.ccsessions.core.AirArchive
+import dev.xstreamka.ccsessions.core.ChatAgent
 import dev.xstreamka.ccsessions.core.CodexParser
 import dev.xstreamka.ccsessions.core.I18n
 import dev.xstreamka.ccsessions.core.LiveStatus
@@ -46,10 +49,23 @@ import java.awt.datatransfer.StringSelection
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Supplier
 import javax.swing.Icon
 
 object SessionActions {
+    private val deletingClaude = ConcurrentHashMap.newKeySet<String>()
+
+    internal fun deleting(id: String) = CodexSessionDeletion.inProgress(id) || id in deletingClaude
+
+    private fun heldElsewhere(project: Project, row: SessionRow): Boolean {
+        if (CodexChats.find(project, row.id)?.session?.heldByAnotherClient() != true) return false
+        Messages.showWarningDialog(project, ChatAgent.forId(row.id).message("chat.acp.sessionInUse"), "CC Sessions")
+        return true
+    }
+
+    private fun hasOpenChat(id: String) =
+        ProjectManager.getInstance().openProjects.any { !it.isDisposed && CodexChats.find(it, id) != null }
 
     /** Текст из бандла, который вычисляется при каждом показе — следует настройке языка плагина без перезапуска. */
     private fun message(@PropertyKey(resourceBundle = I18n.BUNDLE) key: String?): Supplier<String?> =
@@ -80,6 +96,8 @@ object SessionActions {
                 val step = object : BaseListPopupStep<String>(
                     CcBundle.message("cc.action.newSession"), listOf("Claude Code", "Codex"),
                 ) {
+                    override fun getIconFor(value: String) = if (value == "Codex") CcIcons.Codex else CcIcons.Claude
+
                     override fun onChosen(selectedValue: String, finalChoice: Boolean): PopupStep<*>? =
                         doFinalStep { launch(selectedValue == "Codex") }
                 }
@@ -89,21 +107,28 @@ object SessionActions {
     }
 
     /**
-     * Завершить сессию: в архив, закрыть её вкладку терминала, открытую плагином, и вкладку истории (транскрипта).
+     * Завершить сессию: в архив, закрыть её вкладку чата или терминала и вкладку истории (транскрипта).
      * Если сессия сейчас работает — сначала спросить.
      */
     fun archive(project: Project, row: SessionRow) {
-        if (CodexSessionDeletion.inProgress(row.id)) return
+        if (deleting(row.id) || heldElsewhere(project, row)) return
+        val launcher = TerminalLauncher.get(project)
         val chat = CodexChats.find(project, row.id)
+        if (!row.summary.isCodex && chat == null && launcher.focusInOtherProject(row.id)) return
         if (row.liveStatus?.active == true || chat?.session?.busy() == true) {
+            val question = when {
+                chat == null -> "dialog.archiveRunning.message"
+                row.summary.isCodex -> "chat.archiveRunning"
+                else -> "chat.claude.archiveRunning"
+            }
             val answer = Messages.showYesNoDialog(
-                project, CcBundle.message(if (chat != null) "chat.archiveRunning" else "dialog.archiveRunning.message"), CcBundle.message("dialog.archiveRunning.title"), null,
+                project, CcBundle.message(question), CcBundle.message("dialog.archiveRunning.title"), null,
             )
-            if (answer != Messages.YES) return
+            if (answer != Messages.YES || project.isDisposed || CodexChats.find(project, row.id) !== chat) return
         }
         TranscriptEditorProvider.close(project, row.id)
         // Пометку пишем после закрытия вкладки: работающий claude периодически переписывает название и затёр бы её
-        TerminalLauncher.get(project).close(row.id) {
+        launcher.close(row.id) {
             if (row.summary.isCodex) SessionsService.get(project).updateMeta(row.id) { it.copy(archived = true) }
             else AppExecutorUtil.getAppExecutorService().execute { writeAirArchive(project, row, archived = true) }
         }
@@ -149,7 +174,7 @@ object SessionActions {
             val row = e.getData(SessionRow.KEY)
             e.presentation.isVisible = !(claudeOnly && row?.summary?.isCodex == true)
             e.presentation.isEnabled = e.project != null && row != null && CcSettings.enabled(row.id) &&
-                !CodexSessionDeletion.inProgress(row.id)
+                !deleting(row.id)
             if (row?.summary?.isCodex == true) {
                 when (textKey) {
                     "cc.action.rename" -> e.presentation.description = CcBundle.message("codex.rename.description")
@@ -158,13 +183,22 @@ object SessionActions {
                     )
                     "cc.action.archive" -> e.presentation.description = CcBundle.message("codex.archive.description")
                 }
+            } else if (row != null) {
+                when (textKey) {
+                    "cc.action.resume" -> if (CcSettings.get().claudeChat) {
+                        e.presentation.description = CcBundle.message("chat.claude.resume.description")
+                    }
+                    "cc.action.rename" -> if (hasOpenChat(row.id)) {
+                        e.presentation.description = CcBundle.message("codex.rename.description")
+                    }
+                }
             }
         }
 
         override fun actionPerformed(e: AnActionEvent) {
             val project = e.project ?: return
             val row = e.getData(SessionRow.KEY) ?: return
-            if (!CcSettings.enabled(row.id) || claudeOnly && row.summary.isCodex || CodexSessionDeletion.inProgress(row.id)) return
+            if (!CcSettings.enabled(row.id) || claudeOnly && row.summary.isCodex || deleting(row.id)) return
             perform(project, row)
         }
 
@@ -176,40 +210,46 @@ object SessionActions {
      * (в т.ч. ответвлённая копия из диалога), false — если пользователь отменил.
      */
     fun resume(project: Project, row: SessionRow, chat: Boolean? = null): Boolean {
-        if (!CcSettings.enabled(row.id) || CodexSessionDeletion.inProgress(row.id)) return false
+        if (!CcSettings.enabled(row.id) || deleting(row.id)) return false
         val launcher = TerminalLauncher.get(project)
-        if (row.summary.isCodex && !launcher.hasOpenTab(row.id) && launcher.focusInOtherProject(row.id)) return false
-        if (row.summary.isCodex && chat != null && launcher.hasOpenTab(row.id) &&
-            (CodexChats.find(project, row.id) != null) != chat
-        ) {
-            val current = CodexChats.find(project, row.id)
+        fun launch(inChat: Boolean) {
+            // В чате Claude ждём подтверждения от адаптера, что файл свободен.
+            if (!inChat || row.summary.isCodex) unarchive(project, row)
+            launcher.resume(row.summary, row.meta.alias, chat = inChat)
+        }
+        val open = launcher.hasOpenTab(row.id)
+        if (!open && launcher.focusInOtherProject(row.id)) return false
+        val current = CodexChats.find(project, row.id)
+        if (chat != null && open && (current != null) != chat) {
+            if (heldElsewhere(project, row)) return false
+            val title = CcBundle.message(if (row.summary.isCodex) "chat.switch.title" else "chat.claude.switch.title")
             if (current?.session?.busy() == true || row.liveStatus?.active == true) {
-                Messages.showWarningDialog(project, CcBundle.message("chat.switch.busy"), CcBundle.message("chat.switch.title"))
+                val busy = CcBundle.message(if (row.summary.isCodex) "chat.switch.busy" else "chat.claude.switch.busy")
+                Messages.showWarningDialog(project, busy, title)
                 return false
             }
             val answer = Messages.showOkCancelDialog(
                 project, CcBundle.message(if (chat) "chat.switch.toChat" else "chat.switch.toTerminal"),
-                CcBundle.message("chat.switch.title"), CcBundle.message("chat.switch.open"),
+                title, CcBundle.message("chat.switch.open"),
                 CcBundle.message("button.cancel"), Messages.getQuestionIcon(),
             )
             if (answer != Messages.OK || project.isDisposed) return false
-            if (CodexChats.find(project, row.id) !== current || current?.session?.busy() == true ||
-                CodexCatalog.state(row.id)?.effectiveStatus()?.active == true) return false
+            if (!launcher.hasOpenTab(row.id) || CodexChats.find(project, row.id) !== current ||
+                current?.session?.busy() == true || heldElsewhere(project, row) || LiveStatusService.get().state(row.id)?.effectiveStatus()?.active == true) return false
             launcher.close(row.id) {
                 ApplicationManager.getApplication().invokeLater({
-                    if (!launcher.hasOpenTab(row.id) && !CodexSessionDeletion.inProgress(row.id)) {
-                        unarchive(project, row)
-                        launcher.resume(row.summary, row.meta.alias, chat = chat)
+                    if (!launcher.hasOpenTab(row.id) && !deleting(row.id)) {
+                        launch(chat)
                     }
                 }, project.disposed)
             }
             return true
         }
         if (launcher.focus(row.id)) {
-            unarchive(project, row)
+            if (current == null || row.summary.isCodex) unarchive(project, row)
             return true
         }
-        val inChat = chat ?: CcSettings.get().codexChat
+        val inChat = chat ?: CcSettings.chatFor(row.summary)
         val st = row.liveStatus
         if (st != null && st.active) {
             val choice = Messages.showDialog(
@@ -229,16 +269,13 @@ object SessionActions {
                     true
                 }
                 1 -> {
-                    unarchive(project, row)
-                    launcher.resume(row.summary, row.meta.alias, chat = inChat)
+                    launch(inChat)
                     true
                 }
                 else -> false
             }
         }
-        // Из архива возвращаем до запуска: claude при старте берёт название из транскрипта
-        unarchive(project, row)
-        launcher.resume(row.summary, row.meta.alias, chat = inChat)
+        launch(inChat)
         return true
     }
 
@@ -251,14 +288,20 @@ object SessionActions {
     }
 
     class OpenCodex(private val chat: Boolean) :
-        RowAction(if (chat) "chat.open" else "chat.openTerminal", icon = if (chat) CcIcons.Codex else null) {
+        RowAction(if (chat) "chat.open" else "chat.openTerminal") {
         override fun update(e: AnActionEvent) {
             super.update(e)
-            e.presentation.isVisible = e.getData(SessionRow.KEY)?.summary?.isCodex == true
+            val row = e.getData(SessionRow.KEY)
+            e.presentation.isVisible = row != null
+            e.presentation.icon = when {
+                !chat -> null
+                row?.summary?.isCodex == true -> CcIcons.Codex
+                else -> CcIcons.Claude
+            }
         }
 
         override fun perform(project: Project, row: SessionRow) {
-            if (row.summary.isCodex) resume(project, row, chat = chat)
+            resume(project, row, chat = chat)
         }
     }
 
@@ -275,25 +318,27 @@ object SessionActions {
 
     /**
      * Имя сессии для Claude Code (claude --resume <имя>), Air и списка.
-     * Открыта во вкладке плагина — отправляем туда /rename (работающий claude сам переписывает название
+     * Для открытого чата меняем только псевдоним в CC Sessions, не трогая транскрипт адаптера.
+     * Открыта в терминале плагина — отправляем туда /rename (работающий claude сам переписывает название
      * и затёр бы запись в транскрипте); не запущена — дописываем имя в транскрипт, как /rename и Air.
      */
     class Rename : RowAction("cc.action.rename", "cc.action.rename.description", AllIcons.Actions.Edit) {
         override fun perform(project: Project, row: SessionRow) {
             val launcher = TerminalLauncher.get(project)
-            if (!row.summary.isCodex && row.liveStatus?.active == true && !launcher.hasOpenTab(row.id)) {
+            val aliasOnly = row.summary.isCodex || hasOpenChat(row.id)
+            if (!aliasOnly && row.liveStatus?.active == true && !launcher.hasOpenTab(row.id)) {
                 Messages.showInfoMessage(
                     project, CcBundle.message("dialog.rename.otherTerminal"), CcBundle.message("dialog.rename.title"),
                 )
                 return
             }
             val input = Messages.showInputDialog(
-                project, CcBundle.message(if (row.summary.isCodex) "codex.rename.message" else "dialog.rename.message"),
+                project, CcBundle.message(if (aliasOnly) "codex.rename.message" else "dialog.rename.message"),
                 CcBundle.message("dialog.rename.title"), null, row.displayTitle, null,
             ) ?: return
             val name = SessionSummary.oneLine(input, 200)
             val service = SessionsService.get(project)
-            if (row.summary.isCodex) {
+            if (aliasOnly || hasOpenChat(row.id)) {
                 service.updateMeta(row.id) { it.copy(alias = name.ifBlank { null }) }
                 return
             }
@@ -352,7 +397,11 @@ object SessionActions {
     class DeleteSession : RowAction("cc.action.delete", "cc.action.delete.description", AllIcons.General.Delete) {
         override fun perform(project: Project, row: SessionRow) {
             if (row.summary.isCodex) return CodexSessionDeletion.confirm(project, row)
-            if (row.liveStatus?.active == true || TerminalLauncher.get(project).hasOpenTab(row.id)) {
+            fun busy() = LiveStatusService.get().state(row.id)?.effectiveStatus()?.active == true ||
+                ProjectManager.getInstance().openProjects.any {
+                    !it.isDisposed && it.serviceIfCreated<TerminalLauncher>()?.hasOpenTab(row.id) == true
+                }
+            if (row.liveStatus?.active == true || busy()) {
                 Messages.showWarningDialog(
                     project, CcBundle.message("dialog.delete.busy"), CcBundle.message("dialog.delete.title"),
                 )
@@ -373,15 +422,30 @@ object SessionActions {
                 CcBundle.message("dialog.delete.title"), CcBundle.message("button.delete"), CcBundle.message("button.cancel"),
                 Messages.getWarningIcon(),
             )
-            if (answer != Messages.OK) return
+            if (answer != Messages.OK || project.isDisposed) return
+            // За время диалога сессию могли открыть или поставить в очередь на запуск.
+            if (busy() || !deletingClaude.add(row.id)) {
+                Messages.showWarningDialog(project, CcBundle.message("dialog.delete.busy"), CcBundle.message("dialog.delete.title"))
+                return
+            }
             TranscriptEditorProvider.close(project, row.id)
             AppExecutorUtil.getAppExecutorService().execute {
                 try {
                     SessionFiles.delete(paths, files)
+                    ApplicationManager.getApplication().invokeLater {
+                        for (other in ProjectManager.getInstance().openProjects) {
+                            if (other.isDisposed || other === project) continue
+                            TranscriptEditorProvider.close(other, row.id)
+                            other.serviceIfCreated<SessionsService>()?.requestRefresh()
+                        }
+                    }
+                    service<CodexChatPreferences>().forget(ChatAgent.CLAUDE.preferenceKey(row.id))
                     CcData.meta.update(row.id) { SessionMeta() }
                 } catch (e: Exception) {
                     thisLogger().warn("cannot delete session ${row.id}", e)
                     CcData.notify(project, CcBundle.message("notify.deleteFailed"), e.message ?: e.javaClass.simpleName, NotificationType.ERROR)
+                } finally {
+                    deletingClaude.remove(row.id)
                 }
                 SessionsService.get(project).requestRefresh()
             }
@@ -594,7 +658,7 @@ object SessionActions {
         }
 
         private companion object {
-            const val DESCRIPTION = "action.CcSessions.NewSession.description"
+            const val DESCRIPTION = "chat.newSession.description"
         }
     }
 

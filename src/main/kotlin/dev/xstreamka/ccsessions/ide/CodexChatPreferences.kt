@@ -5,9 +5,11 @@ import com.intellij.openapi.components.RoamingType
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
+import dev.xstreamka.ccsessions.core.ChatAgent
 import dev.xstreamka.ccsessions.core.ChatChoiceStore
 import dev.xstreamka.ccsessions.core.ChatChoices
 import dev.xstreamka.ccsessions.core.CodexIds
+import dev.xstreamka.ccsessions.core.SessionSummary
 
 @Service(Service.Level.APP)
 @State(
@@ -29,12 +31,25 @@ internal class CodexChatPreferences : ChatChoiceStore, PersistentStateComponent<
 
     private val choices = mutableMapOf<String, ChatChoices>()
 
+    // Claude ACP помечает даже интерактивный чат как sdk-ts. Само наличие записи
+    // отличает наш чат от внешней SDK-сессии, в том числе при настройках по умолчанию.
+    @Synchronized
+    fun rememberClaudeChat(id: String) {
+        if (CodexIds.validUuid(id)) choices.putIfAbsent(ChatAgent.CLAUDE.preferenceKey(id), ChatChoices())
+    }
+
+    fun passesSdkFilter(summary: SessionSummary, hideSdk: Boolean): Boolean {
+        if (!hideSdk || !summary.isSdk) return true
+        return !summary.isCodex && synchronized(this) { ChatAgent.CLAUDE.preferenceKey(summary.id) in choices }
+    }
+
     @Synchronized
     override fun read(id: String): ChatChoices = choices[id] ?: ChatChoices()
 
     @Synchronized
     override fun update(id: String, change: (ChatChoices) -> ChatChoices) {
-        if (!CodexIds.validUuid(id)) return
+        // Старые ключи Codex оставляем без префикса, у Claude отдельное пространство имён.
+        if (!CodexIds.validUuid(id.removePrefix("claude:"))) return
         val selected = change(read(id))
         val clean = ChatChoices(
             model = selected.model?.takeIf { validOption(it, 256) },
@@ -42,7 +57,7 @@ internal class CodexChatPreferences : ChatChoiceStore, PersistentStateComponent<
             speed = selected.speed?.takeIf { it == "fast" || it == "off" },
             showCommands = selected.showCommands,
         )
-        if (clean == ChatChoices()) choices.remove(id) else choices[id] = clean
+        if (clean == ChatChoices() && !id.startsWith("claude:")) choices.remove(id) else choices[id] = clean
     }
 
     private fun validOption(value: String, limit: Int): Boolean =

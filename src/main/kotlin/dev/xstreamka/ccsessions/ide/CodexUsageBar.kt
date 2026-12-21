@@ -30,6 +30,31 @@ import javax.swing.SwingUtilities
 import javax.swing.Timer
 import kotlin.math.roundToInt
 
+/** Оставшееся время считаем по абсолютным меткам, дату показываем в часовом поясе IDE. */
+internal fun usageReset(reset: Instant, now: Instant, zone: ZoneId = ZoneId.systemDefault()): String? {
+    if (reset <= now) return null
+    // Округление вверх до минуты исключает «0 мин» перед самым сбросом.
+    val minutes = Duration.between(now, reset).minusNanos(1).toMinutes() + 1
+    val days = minutes / 1440
+    val hours = (minutes / 60) % 24
+    val parts = buildList {
+        if (days > 0) add(CcBundle.message("chat.usage.days", days.toString()))
+        if (hours > 0) {
+            val key = when (hours) {
+                1L, 21L -> "chat.usage.reset.hour"
+                2L, 3L, 4L, 22L, 23L -> "chat.usage.reset.hoursFew"
+                else -> "chat.usage.reset.hours"
+            }
+            add(CcBundle.message(key, hours.toString()))
+        }
+        if (days == 0L && minutes % 60 != 0L) {
+            add(CcBundle.message("chat.usage.minutes", (minutes % 60).toString()))
+        }
+    }
+    val format = DateTimeFormatter.ofPattern(CcBundle.message("chat.usage.date"), I18n.formatLocale())
+    return CcBundle.message("chat.usage.reset", parts.joinToString(" "), format.format(reset.atZone(zone)))
+}
+
 internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
     private val details = JPanel(WrapLayout(FlowLayout.LEADING, JBUI.scale(14), JBUI.scale(4))).apply {
         isOpaque = false
@@ -88,7 +113,8 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
 
         val now = Instant.now()
         for (limit in usage.limits) {
-            val expired = limit.resetsAt?.let { it <= now } == true
+            val reset = limit.resetsAt?.let { usageReset(it, now) }
+            val expired = limit.resetsAt != null && reset == null
             val period = period(limit.minutes)
             val text = if (expired) CcBundle.message("chat.usage.pending", period)
                 else CcBundle.message("chat.usage.remaining", period, limit.remaining.toString())
@@ -97,8 +123,7 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
                 horizontalTextPosition = SwingConstants.LEADING
                 iconTextGap = JBUI.scale(5)
             }
-            if (!expired && limit.resetsAt != null) {
-                val reset = CcBundle.message("chat.usage.reset", localTime(limit.resetsAt, now))
+            if (reset != null) {
                 val time = label(reset).apply { foreground = JBColor(0x656B76, 0xA8ADBD) }
                 details.add(group(summary, time, 4))
             } else {
@@ -118,12 +143,15 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
         revalidate()
         repaint()
 
-        // В момент сброса меняем только подпись. Запросами управляет контроллер.
+        // Обновляем только подпись при смене оставшейся минуты или в момент сброса.
+        // Запросами управляет контроллер.
         expiry.stop()
         if (!isDisplayable) return
-        val next = usage.limits.mapNotNull { it.resetsAt }.filter { it > now }.minOrNull() ?: return
-        val delay = Duration.between(now, next).coerceAtMost(Duration.ofMillis(Int.MAX_VALUE.toLong()))
-        expiry.initialDelay = delay.toMillis().coerceAtLeast(1).toInt()
+        val next = usage.limits.mapNotNull { it.resetsAt }.filter { it > now }.minOfOrNull {
+            val remaining = Duration.between(now, it).minusNanos(1)
+            remaining.minusMinutes(remaining.toMinutes()).toMillis() + 1
+        } ?: return
+        expiry.initialDelay = next.toInt()
         expiry.start()
     }
 
@@ -203,13 +231,5 @@ internal class CodexUsageBar(onRefresh: () -> Unit) : JPanel(BorderLayout()) {
         minutes % 1440 == 0L -> CcBundle.message("chat.usage.days", (minutes / 1440).toString())
         minutes % 60 == 0L -> CcBundle.message("chat.usage.hours", (minutes / 60).toString())
         else -> CcBundle.message("chat.usage.minutes", minutes.toString())
-    }
-
-    private fun localTime(reset: Instant, now: Instant): String {
-        val zone = ZoneId.systemDefault()
-        val local = reset.atZone(zone)
-        val pattern = if (local.toLocalDate() == now.atZone(zone).toLocalDate()) "HH:mm"
-            else CcBundle.message("chat.usage.date")
-        return local.format(DateTimeFormatter.ofPattern(pattern, I18n.formatLocale()))
     }
 }

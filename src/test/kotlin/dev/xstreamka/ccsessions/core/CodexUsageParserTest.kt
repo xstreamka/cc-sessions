@@ -13,6 +13,13 @@ class CodexUsageParserTest {
     private fun limits(meters: String) =
         CodexUsageParser.limits(json("""{"pools":[{"poolId":"codex","meters":[$meters]}]}"""))
 
+    @Test fun claudeExceededOverridesMissingOrStalePercent() {
+        val result = CodexUsageParser.limits(json("""{"pools":[{"poolId":"plan","meters":[
+            {"window":"PT5H","status":"exceeded"},{"window":"P7D","status":"exceeded","usedPercent":83}
+        ]}]}"""), ChatAgent.CLAUDE)
+        assertEquals(listOf(0, 0), result.map { it.remaining })
+    }
+
     @Test
     fun bothFormatsShowTheSamePlanAndEmail() {
         val expected = CodexAccount("a@example.test", "ChatGPT Pro")
@@ -36,6 +43,14 @@ class CodexUsageParserTest {
     }
 
     @Test
+    fun codexStillUsesStandardFieldsAndRejectsUnknownLegacyKinds() {
+        assertEquals(CodexAccount("Demo", "ChatGPT Plus"), account("""
+            {"kind":"future","name":"Demo","label":"ChatGPT Plus","_meta":{"claudeCode":{"kind":"api_key"}}}
+        """))
+        assertNull(legacy("""{"kind":"unknown","label":"API key"}"""))
+    }
+
+    @Test
     fun ambiguousAndInactiveAccountsAreNotSelected() {
         assertNull(account("""{"name":"A"},{"name":"B"}"""))
         assertNull(account("""{"name":"A","active":true},{"name":"B","active":true}"""))
@@ -56,6 +71,7 @@ class CodexUsageParserTest {
     fun apiKeyNeverExposesAccountFieldsOrRawLabel() {
         val safe = CodexAccount("API key", null)
         assertEquals(safe, account("""{"label":"OpenAI API key (example)","name":"hidden","email":"a@example.test"}"""))
+        assertEquals(safe, account("""{"label":"API key sk-synthetic","email":"hidden"}"""))
         assertEquals(safe, legacy("""{"kind":"apiKey","label":"hidden","account":{"plan":"hidden"}}"""))
         assertEquals(safe, legacy("""{"kind":"api_key","label":"hidden"}"""))
         assertNull(account("""{"label":"sk-synthetic"}"""))
@@ -64,6 +80,82 @@ class CodexUsageParserTest {
     @Test
     fun apiKeyInFallbackNameIsAlsoRedacted() {
         assertEquals(CodexAccount("API key", null), account("""{"name":"API key (example)"}"""))
+    }
+
+    private fun claude(fields: String) = CodexUsageParser.account(
+        json("""{"state":"authenticated","accounts":[{"active":true,$fields}]}"""), ChatAgent.CLAUDE)
+
+    private fun claudeLegacy(fields: String) =
+        CodexUsageParser.legacyAccount(json("""{"authStatus":{$fields}}"""), ChatAgent.CLAUDE)
+
+    @Test
+    fun claudeKeepsTheTierLabelAndOnlyTheDisplayIdentity() {
+        val expected = CodexAccount("a@example.test", "Claude Ultra")
+        assertEquals(expected, claude("""
+            "email":"a@example.test","label":"Claude Ultra","organization":"hidden","description":"hidden",
+            "_meta":{"claudeCode":{"kind":"account","plan":"max","detail":"hidden"}}
+        """))
+        assertEquals(expected, claudeLegacy("""
+            "kind":"account","label":"Claude Ultra","detail":"hidden",
+            "account":{"email":"a@example.test","plan":"max","organization":"hidden"}
+        """))
+        assertEquals(CodexAccount("Demo", "Claude Pro"), claude("""
+            "name":"Demo","_meta":{"claudeCode":{"kind":"account","plan":"pro"}}
+        """))
+        assertEquals(CodexAccount(null, "Claude subscription"), claudeLegacy("""
+            "kind":"account","label":"Claude subscription","detail":"OAuth token"
+        """))
+    }
+
+    @Test
+    fun claudeDoesNotExposeCredentialsOrProviderDetails() {
+        val key = CodexAccount("API key", null)
+        assertEquals(key, claude("""
+            "label":"hidden","email":"a@example.test","_meta":{"claudeCode":{"kind":"api_key","detail":"hidden"}}
+        """))
+        assertEquals(key, claudeLegacy("""
+            "kind":"api_key","label":"Anthropic API key","detail":"hidden"
+        """))
+        assertEquals(CodexAccount("Custom model gateway", null), claude("""
+            "label":"Custom model gateway","description":"hidden","name":"hidden",
+            "_meta":{"claudeCode":{"kind":"gateway","detail":"hidden","plan":"hidden"}}
+        """))
+        assertEquals(CodexAccount("AWS Bedrock", null), claudeLegacy("""
+            "kind":"external","label":"AWS Bedrock","detail":"hidden","account":{"email":"hidden"}
+        """))
+        assertNull(claude("""
+            "email":"sk-ant-synthetic","name":"Bearer synthetic","description":"hidden","organization":"hidden",
+            "_meta":{"claudeCode":{"kind":"account","plan":"sk-ant-synthetic","detail":"hidden","email":"hidden"}}
+        """))
+        assertNull(claudeLegacy("""
+            "kind":"none","label":"Not logged in"
+        """))
+    }
+
+    @Test
+    fun claudeOnlyUsesPlanEvenWhenOtherPoolsHaveWindows() {
+        val other = """[{"window":"P7D","usedPercent":90}]"""
+        val params = json("""{"pools":[
+            {"poolId":"extra_usage","meters":$other},{"poolId":"seven_day_opus","meters":$other},
+            {"poolId":"codex","meters":$other},
+            {"poolId":"plan","state":"exhausted","meters":[
+                {"meterId":"seven_day","window":"P7D","usedPercent":16.7,"resetsAt":"2026-12-26T14:10:00Z"},
+                {"meterId":"five_hour","window":"PT5H","usedPercent":100,"status":"exceeded"}
+            ]}
+        ]}""")
+        assertEquals(listOf(CodexLimit(300, 0, null), CodexLimit(10080, 83, Instant.parse("2026-12-26T14:10:00Z"))),
+            CodexUsageParser.limits(params, ChatAgent.CLAUDE))
+        assertEquals(listOf(CodexLimit(10080, 10, null)), CodexUsageParser.limits(params))
+    }
+
+    @Test
+    fun claudeWithoutUsageDoesNotInventRemainingPercent() {
+        val params = json("""{"pools":[
+            {"poolId":"extra_usage","meters":[{"meterId":"monthly_cap","usedPercent":20,"unit":"USD"}]},
+            {"poolId":"plan","state":"unavailable","meters":[{"window":"P7D","usedPercent":15}]},
+            {"poolId":"plan","meters":[{"window":"PT5H","status":"ok"}]}
+        ]}""")
+        assertEquals(emptyList<CodexLimit>(), CodexUsageParser.limits(params, ChatAgent.CLAUDE))
     }
 
     @Test

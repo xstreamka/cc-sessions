@@ -5,6 +5,7 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.util.IconUtil
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
+import dev.xstreamka.ccsessions.core.ChatAgent
 import java.awt.BasicStroke
 import java.awt.Component
 import java.awt.GradientPaint
@@ -21,9 +22,9 @@ import javax.swing.SwingConstants
 import javax.swing.Timer
 
 /** Видна уже при запуске JCEF. Перерисовываем только индикатор и только в открытой вкладке. */
-internal class CodexChatLoader : JPanel(GridBagLayout()) {
+internal class CodexChatLoader(private val agent: ChatAgent = ChatAgent.CODEX) : JPanel(GridBagLayout()) {
     private val label = JBLabel().apply {
-        icon = Spinner(this)
+        icon = Spinner(this, agent)
         horizontalTextPosition = SwingConstants.CENTER
         verticalTextPosition = SwingConstants.BOTTOM
         iconTextGap = JBUI.scale(12)
@@ -50,11 +51,11 @@ internal class CodexChatLoader : JPanel(GridBagLayout()) {
     }
 
     fun refreshText() {
-        label.text = CcBundle.message("chat.panel.loading")
+        label.text = CcBundle.message(if (agent == ChatAgent.CLAUDE) "chat.panel.loading.claude" else "chat.panel.loading")
     }
 
-    private class Spinner(owner: Component) : Icon {
-        private val logo = IconUtil.scale(CcIcons.Codex, owner, 2f)
+    private class Spinner(owner: Component, agent: ChatAgent = ChatAgent.CODEX) : Icon {
+        private val logo = IconUtil.scale(if (agent == ChatAgent.CLAUDE) CcIcons.Claude else CcIcons.Codex, owner, 2f)
         private val track = JBColor(0xE2EAF7, 0x303A49)
         private val accent = JBColor(0x2764CF, 0x79B5FF)
         private val tail = JBColor(0xA6BDF0, 0x475D9C)

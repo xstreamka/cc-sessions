@@ -66,9 +66,12 @@ import javax.swing.JPanel
 
 /** Для Codex сохраняем имя из session_index.jsonl и путь к rollout для действий на панели редактора. */
 internal fun parseTranscriptForView(
-    sessionId: String, lines: Sequence<String>, size: Long, source: SessionSummary?,
+    sessionId: String, lines: Sequence<String>, size: Long, source: SessionSummary?, path: Path? = source?.file,
 ): Transcript {
-    if (!CodexIds.isCodex(sessionId)) return TranscriptParser.parse(sessionId, lines, size)
+    if (!CodexIds.isCodex(sessionId)) {
+        val result = TranscriptParser.parse(sessionId, lines, size)
+        return result.copy(summary = result.summary.copy(file = path))
+    }
     require(source != null && source.id == sessionId)
     return CodexParser.parse(sessionId, lines).copy(summary = source)
 }
@@ -278,7 +281,7 @@ class TranscriptEditor(
                 if (!full && size == lastSize && (source == null || source == lastTranscript?.summary)) return@executeOnPooledThread
                 val reader = if (isCodex) Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).bufferedReader()
                     else Files.newBufferedReader(path)
-                val t = reader.useLines { parseTranscriptForView(sessionId, it, size, source) }
+                val t = reader.useLines { parseTranscriptForView(sessionId, it, size, source, path) }
                 lastSize = size
                 lastTranscript = t
                 if (isCodex) ApplicationManager.getApplication().invokeLater({ updateTabTitle() }, project.disposed)

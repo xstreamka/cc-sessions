@@ -16,6 +16,12 @@ class CodexTranscriptViewTest {
     private val viewer = TranscriptHtml()
     private val options = TranscriptHtml.Options(dark = true)
 
+    @Test fun claudeViewKeepsTheTranscriptPathForChatActions() {
+        val path = Path.of("projects", "-sample", "$uuid.jsonl")
+        val transcript = parseTranscriptForView(uuid, emptySequence(), 0, null, path)
+        assertEquals(path, transcript.summary.file)
+    }
+
     @Test
     fun codexUsesIndexedNameAndFileButDisplaysNativeIds() {
         val source = SessionSummary(

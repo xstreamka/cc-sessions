@@ -32,6 +32,15 @@ internal data class ChatState(
     val showCommands: Boolean = false,
 )
 
+/** Для сессий без хуков отслеживаем ход по ACP. Подтверждение всегда видно сразу. */
+internal fun ChatState.liveOverlay(withoutHooks: Boolean): LiveStatus? = when {
+    permission != null -> LiveStatus.WAITING_PERMISSION
+    !withoutHooks || sessionInUse -> null
+    phase == ChatPhase.RUNNING || phase == ChatPhase.STOPPING -> LiveStatus.WORKING
+    phase == ChatPhase.READY -> if (error == null) LiveStatus.IDLE else LiveStatus.ERROR
+    else -> null
+}
+
 /** Только параметры, явно выбранные пользователем в этом чате. */
 internal data class ChatChoices(
     val model: String? = null,
@@ -43,4 +52,23 @@ internal data class ChatChoices(
 internal interface ChatChoiceStore {
     fun read(id: String): ChatChoices
     fun update(id: String, change: (ChatChoices) -> ChatChoices)
+}
+
+/** Агент выбирается при создании вкладки. UUID адаптера не содержит имени агента. */
+internal enum class ChatAgent(val label: String) {
+    CODEX("Codex"), CLAUDE("Claude");
+
+    val effortId get() = if (this == CLAUDE) "effort" else "reasoning_effort"
+    val speedId get() = if (this == CLAUDE) "fast" else "fast-mode"
+    val fastValue get() = if (this == CLAUDE) "on" else "fast"
+
+    fun message(key: String, vararg args: Any?) =
+        I18n.msg(if (this == CLAUDE) "$key.claude" else key, *args)
+
+    fun sessionKey(uuid: String): String = if (this == CODEX) CodexIds.key(uuid) else uuid
+    fun preferenceKey(uuid: String): String = if (this == CODEX) uuid else "claude:$uuid"
+
+    companion object {
+        fun forId(id: String): ChatAgent = if (CodexIds.isCodex(id)) CODEX else CLAUDE
+    }
 }

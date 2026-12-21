@@ -7,6 +7,7 @@ import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
 import dev.xstreamka.ccsessions.core.CodexIds
+import dev.xstreamka.ccsessions.core.SessionSummary
 
 @Service(Service.Level.APP)
 @State(name = "CcSessionsSettings", storages = [Storage("cc-sessions.xml")])
@@ -14,6 +15,8 @@ class CcSettings : SimplePersistentStateComponent<CcSettings.S>(S()) {
 
     class S : BaseState() {
         var claudeEnabled by property(true)
+        var claudeChat by property(false)
+        var claudeAdapter by string("")
         var codexEnabled by property(true)
         var codexCommand by string("codex")
         var codexChat by property(false)
@@ -72,6 +75,8 @@ class CcSettings : SimplePersistentStateComponent<CcSettings.S>(S()) {
         }
 
         fun enabled(id: String): Boolean = if (CodexIds.isCodex(id)) get().codexEnabled else get().claudeEnabled
+
+        fun chatFor(s: SessionSummary): Boolean = if (s.isCodex) get().codexChat else get().claudeChat
 
         fun get(): S = service<CcSettings>().state
     }

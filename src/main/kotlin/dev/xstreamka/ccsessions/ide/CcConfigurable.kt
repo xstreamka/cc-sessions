@@ -53,11 +53,21 @@ class CcConfigurable : BoundConfigurable("CC Sessions") {
                 }.enabledIf(codex.selected)
             }
             group(CcBundle.message("settings.group.launch")) {
+                row(CcBundle.message("chat.claude.settings.open")) {
+                    comboBox(listOf("terminal", "chat"), textListCellRenderer { it?.let { mode -> CcBundle.message("chat.mode.$mode") } })
+                        .bindItem({ if (s.claudeChat) "chat" else "terminal" }, { s.claudeChat = it == "chat" })
+                        .comment(CcBundle.message("chat.settings.open.comment"))
+                }
+                row(CcBundle.message("chat.claude.settings.adapter")) {
+                    textField().bindText({ s.claudeAdapter.orEmpty() }, { s.claudeAdapter = it.trim() })
+                        .columns(COLUMNS_LARGE)
+                        .comment(CcBundle.message("chat.claude.settings.adapter.comment"))
+                }
                 row(CcBundle.message("settings.command")) {
                     textField()
                         .bindText({ s.claudeCommand.orEmpty() }, { s.claudeCommand = it.ifBlank { "claude" } })
                         .columns(COLUMNS_LARGE)
-                        .comment(CcBundle.message("settings.command.comment"))
+                        .comment(CcBundle.message("chat.claude.settings.terminal"))
                 }
                 row(CcBundle.message("settings.newSessionArgs")) {
                     textField().bindText({ s.newSessionArgs.orEmpty() }, { s.newSessionArgs = it }).columns(COLUMNS_LARGE)

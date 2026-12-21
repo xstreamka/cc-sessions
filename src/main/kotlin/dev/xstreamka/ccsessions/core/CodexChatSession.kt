@@ -19,6 +19,7 @@ internal class CodexChatSession(
     private val original: String?,
     private val fork: Boolean,
     private val choices: ChatChoiceStore? = null,
+    private val agent: ChatAgent = ChatAgent.CODEX,
     private val changed: () -> Unit,
 ) : AutoCloseable {
     init { require(original == null || CodexIds.validUuid(original)) }
@@ -27,7 +28,7 @@ internal class CodexChatSession(
         private set
     @Volatile var cwd: String? = null
         private set
-    private var conversation = AcpConversation()
+    private var conversation = AcpConversation(agent)
     private var phase = ChatPhase.CONNECTING
     private var client: AcpClient? = null
     private var usage: CodexUsageMonitor? = null
@@ -54,12 +55,13 @@ internal class CodexChatSession(
         val id = sessionId ?: return
         if (disposed || visible == showCommands) return
         showCommands = visible
-        choices?.update(id) { it.copy(showCommands = visible) }
+        choices?.update(agent.preferenceKey(id)) { it.copy(showCommands = visible) }
         changed()
     }
 
     @Synchronized fun refreshUsage() { usage?.refresh() }
     @Synchronized fun title(): String? = conversation.title
+    @Synchronized fun heldByAnotherClient() = sessionInUse
     @Synchronized fun busy() = phase == ChatPhase.RUNNING || phase == ChatPhase.STOPPING || decisions.isNotEmpty()
 
     @Synchronized fun start() {
@@ -87,6 +89,7 @@ internal class CodexChatSession(
                         },
                         onPermission = { request, reply -> permission(attempt, request, reply) },
                         onExit = { reason -> current(attempt) { fail(reason) } },
+                        agent = agent,
                         onUsage = { method, params -> current(attempt) { usage?.update(method, params) } },
                     )
                     if (disposed || generation != attempt) {
@@ -94,7 +97,7 @@ internal class CodexChatSession(
                         return@execute
                     }
                     this.cwd = cwd
-                    conversation = AcpConversation()
+                    conversation = AcpConversation(agent)
                     client = connection
                     connect(connection, cwd, attempt)
                 }
@@ -109,6 +112,14 @@ internal class CodexChatSession(
             addProperty("protocolVersion", 1)
             add("clientCapabilities", JsonObject().apply {
                 add("session", JsonObject().apply { add("notices", JsonObject()) })
+                if (agent == ChatAgent.CLAUDE) {
+                    // Поддерживаем проверку занятости файла перед загрузкой и перед ходом.
+                    val guard = JsonObject().apply {
+                        addProperty("version", 1)
+                        add("capabilities", JsonArray().apply { add("sessionWriterGuard") })
+                    }
+                    add("_meta", JsonObject().apply { add("jetbrains", JsonObject().apply { add("air", guard) }) })
+                }
             })
             add("clientInfo", JsonObject().apply {
                 addProperty("name", "cc-sessions")
@@ -129,7 +140,7 @@ internal class CodexChatSession(
         }
         fun load(id: String) {
             val request = params(id)
-            choices?.read(id)?.let { saved ->
+            choices?.read(agent.preferenceKey(id))?.let { saved ->
                 showCommands = saved.showCommands
                 // ACP применяет параметры по порядку. Модель определяет доступные усилия и скорость.
                 val options = JsonArray()
@@ -141,8 +152,8 @@ internal class CodexChatSession(
                     })
                 }
                 option("model", saved.model)
-                option("reasoning_effort", saved.effort)
-                option("fast-mode", saved.speed)
+                option(agent.effortId, saved.effort)
+                option(agent.speedId, if (saved.speed == "fast") agent.fastValue else saved.speed)
                 if (options.size() > 0) request.add("configOptions", options)
             }
             setup(acp.request("session/load", request), attempt, ::ready)
@@ -152,21 +163,21 @@ internal class CodexChatSession(
             val caps = hello.obj("agentCapabilities")
             supportsImages = caps?.obj("promptCapabilities")?.bool("image") == true
             if (caps?.obj("auth") != null || caps?.obj("quota") != null || caps?.obj("_meta")?.has("authStatus") == true) {
-                usage = CodexUsageMonitor(acp, caps, pool, changed)
+                usage = CodexUsageMonitor(acp, caps, pool, changed, agent)
             }
             val id = sessionId
             when {
-                (id != null || fork) && caps?.bool("loadSession") != true -> error(I18n.msg("chat.noLoad"))
+                (id != null || fork) && caps?.bool("loadSession") != true -> error(agent.message("chat.noLoad"))
                 id != null -> load(id)
                 else -> {
                     val method = if (fork) "session/fork" else "session/new"
                     setup(acp.request(method, params(original)), attempt) { created ->
                         val assigned = created.str("sessionId")
                         check(assigned != null && CodexIds.validUuid(assigned) && assigned != original) {
-                            I18n.msg("chat.invalidId")
+                            agent.message("chat.invalidId")
                         }
                         sessionId = assigned
-                        // Адаптер Codex возвращает из fork только метаданные. Историю получаем через load.
+                        // Историю ответвления получаем через load.
                         if (fork) load(assigned) else ready(created)
                     }
                 }
@@ -191,7 +202,7 @@ internal class CodexChatSession(
         if (!canSubmit() || text.isBlank() && images.isEmpty()) return false
         if (images.isNotEmpty()) {
             val rejection = when {
-                !supportsImages -> I18n.msg("chat.image.unsupported")
+                !supportsImages -> agent.message("chat.image.unsupported")
                 images.sumOf { it.data.length.toLong() } > ChatImage.MAX_BASE64 -> I18n.msg("chat.image.tooLarge")
                 else -> null
             }
@@ -230,13 +241,20 @@ internal class CodexChatSession(
                 if (!stopping && !acp.closed && ex != null && previews.isNotEmpty()) {
                     imagePromptRejected = conversation.rejectImages(previews.first())
                 }
+                // При конфликте записи адаптер завершает свою сессию. Следующий ход требует переподключения.
+                if (ex is AcpSessionInUseException || ex?.cause is AcpSessionInUseException) {
+                    sessionInUse = true
+                    conversation.cancelPendingTools()
+                    fail(reason(ex))
+                    return@current
+                }
                 cancelDecisions()
                 phase = ChatPhase.READY
                 error = when {
                     cancelled -> null
                     ex != null -> reason(ex)
                     result?.str("stopReason") in listOf("max_tokens", "max_turn_requests", "refusal") ->
-                        I18n.msg("chat.stopped", result.str("stopReason"))
+                        agent.message("chat.stopped", result.str("stopReason"))
                     else -> null
                 }
                 changed()
@@ -256,14 +274,17 @@ internal class CodexChatSession(
         phase = ChatPhase.CONFIGURING
         error = null
         changed()
-        val params = sessionParams().apply { addProperty("configId", id); addProperty("value", value) }
+        val params = sessionParams().apply {
+            addProperty("configId", id)
+            addProperty("value", if (selector === config.speed && value == "fast") agent.fastValue else value)
+        }
         acp.request("session/set_config_option", params).whenComplete { result, ex ->
             current(attempt) {
                 if (ex == null) {
                     conversation.configure(result)
                     // Не запоминаем значения из профиля и неподтверждённый выбор из интерфейса.
                     val confirmed = conversation.config
-                    val key = checkNotNull(sessionId)
+                    val key = agent.preferenceKey(checkNotNull(sessionId))
                     when {
                         selector === config.model && confirmed.model?.current == value ->
                             choices?.update(key) { it.copy(model = value) }
@@ -309,7 +330,7 @@ internal class CodexChatSession(
         changed()
         pool.schedule({
             current(attempt) {
-                if (phase == ChatPhase.STOPPING && turn == cancelled) fail(I18n.msg("chat.cancelTimeout"))
+                if (phase == ChatPhase.STOPPING && turn == cancelled) fail(agent.message("chat.cancelTimeout"))
             }
         }, 12, TimeUnit.SECONDS)
     }

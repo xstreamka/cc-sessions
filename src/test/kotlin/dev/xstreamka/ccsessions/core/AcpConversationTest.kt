@@ -30,6 +30,27 @@ class AcpConversationTest {
         })
     }
 
+    @Test fun largeClaudeApprovalKeepsTheChangeVisibleAndMarksPartialPreview() {
+        val common = "x".repeat(55_000)
+        val request = json("""{"toolCall":{"title":"Write","content":[
+          {"type":"diff","path":"demo.txt","oldText":"${common}BEFORE","newText":"${common}AFTER"}
+        ]}}""")
+        val detail = AcpConversation(ChatAgent.CLAUDE).permission(request, "req").detail
+        assertTrue("BEFORE" in detail && "AFTER" in detail)
+        assertTrue(I18n.msg("chat.history.partialDiff") in detail)
+        assertTrue(detail.length < 50_000)
+    }
+
+    @Test fun claudeApprovalShowsTheProposedWriteWhenItIsOnlyInTheDiff() {
+        val request = json("""{"toolCall":{"title":"Write","rawInput":{"file_path":"demo.txt"},"content":[
+          {"type":"diff","path":"demo.txt","oldText":"BEFORE","newText":"AFTER"},
+          {"type":"diff","path":"hidden","newText":"omitted","annotations":{"audience":["assistant"]}}
+        ]}}""")
+        val detail = AcpConversation(ChatAgent.CLAUDE).permission(request, "req").detail
+        for (expected in listOf("demo.txt", "BEFORE", "AFTER")) assertTrue(expected in detail)
+        assertFalse("omitted" in detail)
+    }
+
     @Test fun noticesAreSeparateFromPromptsAndAnswers() {
         chunk("agent", "Before")
         update("""{"sessionUpdate":"notice","severity":"warning","title":"Cannot update","description":"timeout"}""")

@@ -41,7 +41,9 @@ internal object ChatHtml {
 
     open class Row(val item: ChatItem?, val body: String)
 
-    class Page(val rows: Map<Int, Row>, val language: String, val plain: Boolean) {
+    class Page(
+        val rows: Map<Int, Row>, val language: String, val plain: Boolean, val agent: ChatAgent = ChatAgent.CODEX,
+    ) {
         fun text(): String = rows.values.joinToString("\n\n") { it.body }
 
         // Страница передаёт только непрозрачный ключ, без пути и исходных данных.
@@ -71,9 +73,10 @@ internal object ChatHtml {
 
     fun render(
         items: List<ChatItem>, previous: Page? = null, plain: Boolean = false, showCommands: Boolean = false,
+        agent: ChatAgent = ChatAgent.CODEX,
     ): Page {
         val language = I18n.formatLocale().language
-        val cache = previous?.takeIf { it.plain == plain && it.language == language }?.rows
+        val cache = previous?.takeIf { it.plain == plain && it.language == language && it.agent == agent }?.rows
         val earlier = cache?.get(-1) ?: I18n.msg("chat.history.earlier").let { note ->
             Row(null, if (plain) note else "<aside>${esc(note)}</aside>")
         }
@@ -92,7 +95,7 @@ internal object ChatHtml {
 
         fun row(index: Int, item: ChatItem): Row =
             cache?.get(index)?.takeIf { it.item == item } ?: Row(item, when (item) {
-                is ChatItem.Message -> message(item, plain)
+                is ChatItem.Message -> message(item, plain, agent)
                 is ChatItem.Notice -> notice(item, plain)
                 is ChatItem.Tool -> tool(item, plain)
             })
@@ -135,7 +138,7 @@ internal object ChatHtml {
             if (end > first) break
         }
         if (end > 0) rows.add(-1 to earlier)
-        return Page(rows.asReversed().toMap(LinkedHashMap()), language, plain)
+        return Page(rows.asReversed().toMap(LinkedHashMap()), language, plain, agent)
     }
 
     private class Summary(val commands: Commands, plain: Boolean, language: String) :
@@ -240,9 +243,9 @@ internal object ChatHtml {
         }
     }
 
-    private fun message(item: ChatItem.Message, plain: Boolean): String {
+    private fun message(item: ChatItem.Message, plain: Boolean, agent: ChatAgent): String {
         val author = if (item.user) "user" else "assistant"
-        val label = I18n.msg("chat.history.$author")
+        val label = if (item.user) I18n.msg("chat.history.user") else agent.label
         val text = clip(item.text, MAX_MESSAGE)
         val images = if (item.user) item.images.take(16) else emptyList()
         if (plain) return buildString {

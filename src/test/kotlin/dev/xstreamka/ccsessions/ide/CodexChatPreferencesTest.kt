@@ -3,6 +3,7 @@ package dev.xstreamka.ccsessions.ide
 import com.intellij.util.xmlb.XmlSerializer
 import dev.xstreamka.ccsessions.core.ChatChoices
 import dev.xstreamka.ccsessions.core.CodexIds
+import dev.xstreamka.ccsessions.core.SessionSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,6 +17,52 @@ class CodexChatPreferencesTest {
         val xml = XmlSerializer.serialize(store.getState())
         val state = XmlSerializer.deserialize(xml, CodexChatPreferences.S::class.java)
         return CodexChatPreferences().apply { loadState(state) }
+    }
+
+    @Test fun sdkFilterKeepsOurClaudeChatsAfterRestartEvenWithoutOtherPreferences() {
+        val chat = SessionSummary(first, entrypoint = "sdk-ts", prompts = 1)
+        val external = chat.copy(id = second)
+        val direct = chat.copy(entrypoint = "cli")
+        store.update(first) { ChatChoices(effort = "high") } // Настройки Codex с тем же UUID.
+        assertTrue(store.passesSdkFilter(direct, true))
+        assertTrue(store.passesSdkFilter(external, false))
+        assertEquals(false, store.passesSdkFilter(chat, true))
+
+        store.rememberClaudeChat(first)
+        store.rememberClaudeChat(first)
+        val loaded = restored()
+        assertTrue(loaded.passesSdkFilter(chat, true))
+        assertEquals(false, loaded.passesSdkFilter(external, true))
+        assertEquals(2, loaded.getState().chats.size)
+
+        loaded.update("claude:$first") { it.copy(showCommands = true) }
+        loaded.update("claude:$first") { it.copy(showCommands = false) }
+        assertTrue(loaded.passesSdkFilter(chat, true))
+        loaded.forget("claude:$first")
+        assertEquals(false, loaded.passesSdkFilter(chat, true))
+        assertEquals("high", loaded.read(first).effort)
+    }
+
+    @Test fun previousClaudePreferencesIdentifyTheChatButNotOtherSdkSessions() {
+        val summary = SessionSummary(first, entrypoint = "sdk-ts")
+        store.update("claude:$first") { ChatChoices(model = "opus") }
+        val loaded = restored()
+        loaded.rememberClaudeChat(first)
+        assertTrue(loaded.passesSdkFilter(summary, true))
+        assertEquals("opus", loaded.read("claude:$first").model)
+        loaded.rememberClaudeChat("invalid")
+        assertEquals(1, loaded.getState().chats.size)
+    }
+
+    @Test fun sameUuidAcrossAgentsHasIndependentChoices() {
+        val claude = "claude:$first"
+        store.update(claude) { ChatChoices("opus", "high", "fast", true) }
+        store.update(first) { ChatChoices("codex-model", "low", "off") }
+        val loaded = restored()
+        assertEquals(ChatChoices("opus", "high", "fast", true), loaded.read(claude))
+        loaded.forget(claude)
+        assertEquals(ChatChoices(), loaded.read(claude))
+        assertEquals(ChatChoices("codex-model", "low", "off"), loaded.read(first))
     }
 
     @Test fun commandVisibilityIsOptInForOneChatAndSurvivesRestart() {

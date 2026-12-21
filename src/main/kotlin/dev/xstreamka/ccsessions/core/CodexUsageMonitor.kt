@@ -16,6 +16,7 @@ internal class CodexUsageMonitor(
     caps: JsonObject?,
     private val pool: ScheduledExecutorService,
     private val changed: () -> Unit,
+    private val agent: ChatAgent = ChatAgent.CODEX,
 ) : AutoCloseable {
     private val auth = caps?.obj("auth")?.obj("status") != null
     private val quota = caps?.obj("quota") != null
@@ -77,6 +78,9 @@ internal class CodexUsageMonitor(
         if (closed) return
         when (method) {
             "auth/status_update", "_auth/status_update" -> {
+                // Старое уведомление Claude содержит даже отклонённую учётную запись.
+                // При наличии auth/status доверяем только стандартному ответу и его обновлениям.
+                if (agent == ChatAgent.CLAUDE && auth && method == "_auth/status_update") return
                 authVersion++
                 account(params, method.startsWith("_"), pushed = true)
             }
@@ -95,7 +99,7 @@ internal class CodexUsageMonitor(
         // При первом чтении Codex часто возвращает unknown, затем присылает auth/status_update.
         if (!legacy && params.str("state") == "unknown") return
         authFailed = false
-        val next = if (legacy) CodexUsageParser.legacyAccount(params) else CodexUsageParser.account(params)
+        val next = if (legacy) CodexUsageParser.legacyAccount(params, agent) else CodexUsageParser.account(params, agent)
         val old = state.account
         val logout = if (legacy) params.obj("authStatus")?.str("kind") == "none"
             else params.str("state") == "unauthenticated"
@@ -120,7 +124,7 @@ internal class CodexUsageMonitor(
 
     private fun limits(params: JsonObject) {
         quotaFailed = false
-        val windows = CodexUsageParser.limits(params)
+        val windows = CodexUsageParser.limits(params, agent)
         val now = Instant.now()
         // Запрос мог начаться до сброса. Ответ за прошлый период не заменяет
         // обновление по таймеру, даже если пришёл чуть раньше самого таймера.

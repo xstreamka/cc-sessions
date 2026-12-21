@@ -5,6 +5,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.project.ProjectManager
 import dev.xstreamka.ccsessions.core.CodexIds
 import com.intellij.testFramework.ApplicationRule
+import dev.xstreamka.ccsessions.core.ChatAgent
 import dev.xstreamka.ccsessions.core.ChatConfig
 import dev.xstreamka.ccsessions.core.ChatItem
 import dev.xstreamka.ccsessions.core.ChatOption
@@ -29,6 +30,7 @@ import java.awt.image.BufferedImage
 import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
+import javax.swing.JLabel
 import javax.swing.JTextArea
 import javax.swing.SwingUtilities
 import javax.swing.TransferHandler
@@ -38,6 +40,39 @@ class CodexChatPanelTest {
 
     private fun all(c: Component): List<Component> = listOf(c) +
         if (c is Container) c.components.flatMap(::all) else emptyList()
+
+    @Test fun claudePanelLabelsAndNormalizedFastToggle() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val changes = mutableListOf<Pair<String, String>>()
+        val panel = CodexChatPanel(
+            { _, _ -> false }, {}, { id, value -> changes.add(id to value) }, { _, _ -> }, {}, {},
+            agent = ChatAgent.CLAUDE,
+        )
+        try {
+            val loader = all(panel).filterIsInstance<CodexChatLoader>().single()
+            val label = all(loader).filterIsInstance<JLabel>().single()
+            assertTrue("Claude" in label.text)
+            assertNotNull(label.icon)
+            val input = panel.preferredFocus as ChatInput
+            assertTrue("Claude" in input.emptyText.text)
+            assertEquals(input.emptyText.text, input.accessibleContext.accessibleName)
+            val toggle = all(panel).filterIsInstance<JCheckBox>().single { it.text == "Fast" }
+            assertEquals(CcBundle.message("chat.panel.fast.hint.claude"), toggle.toolTipText)
+            fun render(current: String) {
+                val speed = ChatSelector("speed", current, listOf(ChatOption("off", "Standard"), ChatOption("fast", "Fast")))
+                panel.render(ChatState(phase = ChatPhase.READY, config = ChatConfig(speed = speed)))
+            }
+            render("off")
+            toggle.doClick(0)
+            render("fast")
+            assertTrue(toggle.isSelected)
+            toggle.doClick(0)
+            assertEquals(listOf("speed" to "fast", "speed" to "off"), changes)
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
 
     @Test fun loaderCoversStartupAndRetryWithoutBlockingTheDraft() {
         val locale = I18n.localeProvider

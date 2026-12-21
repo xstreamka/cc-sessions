@@ -21,14 +21,18 @@ import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.LightVirtualFile
 import com.intellij.util.concurrency.AppExecutorUtil
+import dev.xstreamka.ccsessions.core.ChatAgent
+import dev.xstreamka.ccsessions.core.ChatItem
 import dev.xstreamka.ccsessions.core.ChatLaunch
-import dev.xstreamka.ccsessions.core.ChatPermission
+import dev.xstreamka.ccsessions.core.ChatState
+import dev.xstreamka.ccsessions.core.liveOverlay
 import dev.xstreamka.ccsessions.core.LiveState
 import dev.xstreamka.ccsessions.core.LiveStatus
 import dev.xstreamka.ccsessions.core.ChatPhase
 import dev.xstreamka.ccsessions.core.CodexAcpLauncher
 import dev.xstreamka.ccsessions.core.CodexChatSession
 import dev.xstreamka.ccsessions.core.CodexIds
+import dev.xstreamka.ccsessions.core.SessionMeta
 import dev.xstreamka.ccsessions.core.SessionSummary
 import dev.xstreamka.ccsessions.core.WslPaths
 import java.beans.PropertyChangeListener
@@ -51,14 +55,17 @@ internal class CodexChats(private val project: Project) : Disposable {
 
     fun find(id: String) = files.firstOrNull { it.sessionId == id }
 
-    fun open(s: SessionSummary?, alias: String?, fork: Boolean, skip: (() -> Boolean)?) {
+    fun open(
+        s: SessionSummary?, alias: String?, fork: Boolean, skip: (() -> Boolean)?,
+        agent: ChatAgent = s?.let { ChatAgent.forId(it.id) } ?: ChatAgent.CODEX,
+    ) {
         ApplicationManager.getApplication().invokeLater({
-            if (!CcSettings.get().codexEnabled || skip?.invoke() == true || CcOpenTabs.ifCreated(project)?.isClosing() == true) return@invokeLater
+            if (!agent.enabled() || skip?.invoke() == true || CcOpenTabs.ifCreated(project)?.isClosing() == true) return@invokeLater
             if (s != null) {
-                if (!s.isCodex || CodexSessionDeletion.inProgress(s.id)) return@invokeLater
+                if (agent != ChatAgent.forId(s.id) || !CodexIds.validUuid(s.nativeId) || SessionActions.deleting(s.id)) return@invokeLater
                 if (!fork && TerminalLauncher.get(project).focus(s.id)) return@invokeLater
             }
-            val file = CodexChatFile(project, s, alias, fork)
+            val file = CodexChatFile(project, s, alias, fork, agent)
             files.add(file)
             try {
                 file.focus()
@@ -73,7 +80,7 @@ internal class CodexChats(private val project: Project) : Disposable {
     fun remove(file: CodexChatFile) {
         if (!files.remove(file)) return
         val id = file.sessionId
-        file.clearApproval()
+        file.clearActivity()
         file.session.close()
         if (!project.isDisposed) {
             if (id != null) CcOpenTabs.ifCreated(project)?.sessionClosed(id) {
@@ -88,15 +95,20 @@ internal class CodexChats(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
-        files.forEach { it.clearApproval(); it.session.close() }
+        files.forEach { it.clearActivity(); it.session.close() }
         files.clear()
     }
 
     companion object {
         fun get(project: Project): CodexChats = project.service()
         fun find(project: Project, id: String): CodexChatFile? =
-            if (CodexIds.isCodex(id) && !project.isDisposed) project.serviceIfCreated<CodexChats>()?.find(id) else null
+            if (!project.isDisposed) project.serviceIfCreated<CodexChats>()?.find(id) else null
     }
+}
+
+private fun ChatAgent.enabled(): Boolean = when (this) {
+    ChatAgent.CODEX -> CcSettings.get().codexEnabled
+    ChatAgent.CLAUDE -> CcSettings.get().claudeEnabled
 }
 
 internal class CodexChatFile(
@@ -104,19 +116,23 @@ internal class CodexChatFile(
     private val source: SessionSummary?,
     alias: String?,
     private val fork: Boolean,
-) : LightVirtualFile(tabTitle(alias ?: source?.title)) {
+    val agent: ChatAgent,
+) : LightVirtualFile(tabTitle(agent, alias ?: source?.title)) {
     private val panels = mutableSetOf<CodexChatPanel>()
     private val scheduled = AtomicBoolean()
     private val pool = AppExecutorUtil.getAppScheduledExecutorService()
     private var started = false
     private var recorded: String? = null
+    private var activity: LiveStatus? = null
     private var approval: String? = null
+    @Volatile private var withoutHooks = false
     @Volatile private var caption: String? = null
 
+    private val preferences = service<CodexChatPreferences>()
     val session = CodexChatSession(
-        pool, ::startAdapter, source?.nativeId, fork, service<CodexChatPreferences>(), ::scheduleRender,
+        pool, ::startAdapter, source?.nativeId, fork, preferences, agent, ::scheduleRender,
     )
-    val sessionId: String? get() = session.sessionId?.let(CodexIds::key)
+    val sessionId: String? get() = session.sessionId?.let(agent::sessionKey)
 
     init { isWritable = false }
 
@@ -125,23 +141,26 @@ internal class CodexChatFile(
 
     /** Все обращения к диску и запуск адаптера выполняются вне EDT. */
     private fun startAdapter(): ChatLaunch {
-        check(!project.isDisposed && CcSettings.get().codexEnabled) { CcBundle.message("chat.disabled") }
+        check(!project.isDisposed && agent.enabled()) { agent.message("chat.disabled") }
         check(TrustedProjects.isProjectTrusted(project)) { CcBundle.message("chat.untrusted") }
-        val base = checkNotNull(project.basePath) { CcBundle.message("chat.noDirectory") }
+        val base = checkNotNull(project.basePath) { agent.message("chat.noDirectory") }
         val paths = if (source == null) {
             CcData.pathsFor(project).also {
-                check(it.isWsl || WslPaths.parse(base) == null) { CcBundle.message("chat.noDirectory") }
+                check(it.isWsl || WslPaths.parse(base) == null) { agent.message("chat.noDirectory") }
             }
-        } else checkNotNull(source.file?.let(CcData::pathsOfFile)) { CcBundle.message("chat.noDirectory") }
+        } else checkNotNull(source.file?.let(CcData::pathsOfFile)) { agent.message("chat.noDirectory") }
         val cwd = source?.cwd?.takeIf { it.isNotBlank() } ?: paths.toClaude(base)
         val st = CcSettings.get()
         val projectRoot = if (paths.wsl?.distro.equals(WslPaths.parse(base)?.distro, ignoreCase = true)) {
             paths.toClaude(base)
         } else cwd
         val builder = CodexAcpLauncher.builder(
-            PathManager.getSystemDir(), st.codexAdapter.orEmpty(), st.codexCommand.orEmpty(), paths, cwd,
-            projectRoot = projectRoot,
+            PathManager.getSystemDir(),
+            if (agent == ChatAgent.CLAUDE) st.claudeAdapter.orEmpty() else st.codexAdapter.orEmpty(),
+            if (agent == ChatAgent.CLAUDE) st.claudeCommand.orEmpty() else st.codexCommand.orEmpty(),
+            paths, cwd, projectRoot = projectRoot, agent = agent,
         )
+        withoutHooks = agent == ChatAgent.CLAUDE && !HookInstaller.isInstalled(paths)
         return ChatLaunch(builder.start(), cwd)
     }
 
@@ -179,35 +198,41 @@ internal class CodexChatFile(
 
     /** На ошибке даём явный выход в терминал. Повторный запуск агента только по выбору пользователя. */
     fun useTerminal() {
-        if (session.busy() || project.isDisposed || !CcSettings.get().codexEnabled) return
+        if (session.busy() || session.heldByAnotherClient() || project.isDisposed || !agent.enabled()) return
         val active = sessionId?.let { id ->
-            CcData.codexSummary(id) ?: source?.copy(id = id) ?: SessionSummary(id, cwd = session.cwd)
+            val known = if (agent == ChatAgent.CLAUDE) SessionsService.get(project).find(id) else CcData.codexSummary(id)
+            known ?: source?.copy(id = id) ?: SessionSummary(id, cwd = session.cwd)
         }
         if (!close()) return
         val launcher = TerminalLauncher.get(project)
         when {
             active != null -> launcher.resume(active, SessionsService.get(project).meta[active.id]?.alias, chat = false)
+            source == null && agent == ChatAgent.CLAUDE -> launcher.newSession(null, chat = false)
             source == null -> launcher.newCodexSession(chat = false)
             fork -> launcher.fork(source, null, chat = false)
             else -> launcher.resume(source, null, chat = false)
         }
     }
 
-    /** В журнале CLI запрос разрешения может появиться с задержкой или отсутствовать. */
-    private fun showApproval(id: String, request: ChatPermission?) {
-        if (approval == request?.id) return
-        if (request == null) return clearApproval()
-        approval = request.id
+    private fun updateActivity(id: String, state: ChatState) {
+        val status = state.liveOverlay(withoutHooks) ?: return clearActivity()
+        if (activity == status && approval == state.permission?.id) return
         val now = System.currentTimeMillis()
-        val cwd = source?.cwd ?: project.basePath?.let { CcData.pathsFor(project).toClaude(it) }
-        LiveStatusService.get().chatApproval(id, LiveState(id, LiveStatus.WAITING_PERMISSION, now, now,
-            cwd = cwd, tool = SessionSummary.oneLine(request.title, 120)))
+        val message = if (status == LiveStatus.IDLE && activity?.active == true) {
+            (state.items.lastOrNull() as? ChatItem.Message)?.takeUnless { it.user }?.text?.take(240)
+        } else null
+        activity = status
+        approval = state.permission?.id
+        LiveStatusService.get().chatActivity(id, LiveState(id, status, now, now,
+            cwd = session.cwd, tool = state.permission?.let { SessionSummary.oneLine(it.title, 120) },
+            lastMessage = message, error = state.error))
     }
 
-    fun clearApproval() {
-        if (approval == null) return
+    fun clearActivity() {
+        if (activity == null) return
+        activity = null
         approval = null
-        sessionId?.let { ApplicationManager.getApplication().serviceIfCreated<LiveStatusService>()?.chatApproval(it, null) }
+        sessionId?.let { ApplicationManager.getApplication().serviceIfCreated<LiveStatusService>()?.chatActivity(it, null) }
     }
 
     private fun scheduleRender() {
@@ -220,11 +245,17 @@ internal class CodexChatFile(
                 val id = sessionId
                 if (id != null && id != recorded && state.phase != ChatPhase.CONNECTING && state.phase != ChatPhase.FAILED) {
                     recorded = id
+                    if (agent == ChatAgent.CLAUDE) preferences.rememberClaudeChat(id)
                     CcOpenTabs.getIfAlive(project)?.sessionOpened(id, chat = true)
                     CodexChats.get(project).changed()
-                    SessionsService.get(project).requestRefresh()
+                    val service = SessionsService.get(project)
+                    if (agent == ChatAgent.CLAUDE && !fork && source != null) {
+                        val row = SessionRow(source, service.meta[id] ?: SessionMeta(), null)
+                        if (row.archived) SessionActions.unarchive(project, row)
+                    }
+                    service.requestRefresh()
                 }
-                if (id != null) showApproval(id, state.permission)
+                if (id != null) updateActivity(id, state)
                 updateTitle()
                 panels.forEach { it.render(state) }
             }, project.disposed)
@@ -234,7 +265,7 @@ internal class CodexChatFile(
     fun updateTitle() {
         val id = sessionId ?: return
         val service = SessionsService.get(project)
-        val next = tabTitle(service.meta[id]?.alias ?: service.find(id)?.title ?: session.title() ?: source?.title)
+        val next = tabTitle(agent, service.meta[id]?.alias ?: service.find(id)?.title ?: session.title() ?: source?.title)
         if (next != name) {
             caption = next
             FileEditorManager.getInstance(project).updateFilePresentation(this)
@@ -242,7 +273,7 @@ internal class CodexChatFile(
     }
 
     companion object {
-        private fun tabTitle(title: String?) = "Codex · " + SessionSummary.oneLine(
+        private fun tabTitle(agent: ChatAgent, title: String?) = "${agent.label} · " + SessionSummary.oneLine(
             title?.takeIf { it.isNotBlank() } ?: CcBundle.message("chat.new"), 40,
         ).replace('/', '∕')
     }
@@ -250,7 +281,9 @@ internal class CodexChatFile(
 
 class CodexChatIconProvider : FileIconProvider, DumbAware {
     override fun getIcon(file: VirtualFile, flags: Int, project: Project?) =
-        if (file is CodexChatFile) CcIcons.Codex else null
+        if (file is CodexChatFile) {
+            if (file.agent == ChatAgent.CLAUDE) CcIcons.Claude else CcIcons.Codex
+        } else null
 }
 
 class CodexChatEditorProvider : FileEditorProvider, DumbAware {
@@ -273,6 +306,7 @@ private class CodexChatEditor(private val file: CodexChatFile) : UserDataHolderB
         onRefreshUsage = chat::refreshUsage,
         onTranscript = file::openTranscript,
         onCommands = chat::setCommandsVisible,
+        agent = file.agent,
     )
     private fun sync() = panel.render(chat.state())
     init {
@@ -281,7 +315,7 @@ private class CodexChatEditor(private val file: CodexChatFile) : UserDataHolderB
     }
     override fun getComponent(): JComponent = panel
     override fun getPreferredFocusedComponent(): JComponent = panel.preferredFocus
-    override fun getName() = "Codex"
+    override fun getName() = file.agent.label
     override fun getFile(): VirtualFile = file
     override fun setState(state: FileEditorState) {}
     override fun isModified() = false

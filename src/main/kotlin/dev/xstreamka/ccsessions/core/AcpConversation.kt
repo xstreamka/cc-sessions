@@ -5,7 +5,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 
 /** Состояние одной сессии ACP v1. Контроллер передаёт события последовательно. */
-internal class AcpConversation {
+internal class AcpConversation(private val agent: ChatAgent = ChatAgent.CODEX) {
     private val history = ArrayList<ChatItem>()
     private val messages = HashMap<Pair<Boolean, String>, Int>()
     private val tools = HashMap<String, Int>()
@@ -253,10 +253,14 @@ internal class AcpConversation {
             if (option.string("type") != "select") continue
             val id = option.nonBlank("id") ?: continue
             if (id == "mode") continue
-            if (id == "fast-mode") {
+            if (id == agent.speedId) {
                 val selector = option.selector(id) ?: continue
                 val values = selector.options.map { it.value }
-                if (selector.current in values && "fast" in values && "off" in values) speed = selector
+                if (selector.current !in values || agent.fastValue !in values || "off" !in values) continue
+                // Для обеих панелей используем off/fast. В Claude на проводе это off/on.
+                fun normalized(value: String) = if (value == agent.fastValue) "fast" else value
+                speed = selector.copy(current = normalized(selector.current),
+                    options = selector.options.map { it.copy(value = normalized(it.value)) })
                 continue
             }
             when (option.nonBlank("category") ?: id) {
@@ -325,7 +329,7 @@ internal class AcpConversation {
         val previous = call.nonBlank("toolCallId")?.let { tools[it] }?.let { history[it] as ChatItem.Tool }
         val prompt = params.obj("_meta")?.obj("permission_prompt")?.takeIf { it.visibleToUser() }
         val action = call.toolTitle(previous)
-        val title = prompt?.nonBlank("title") ?: action ?: I18n.msg("notify.codex.permission")
+        val title = prompt?.nonBlank("title") ?: action ?: I18n.msg(if (agent == ChatAgent.CLAUDE) "notify.live.permission" else "notify.codex.permission")
         val content = call.toolContent()
         // Для уже объявленного инструмента запрос может содержать лишь его id и пути.
         val details = buildList {
@@ -336,7 +340,10 @@ internal class AcpConversation {
             content?.text?.let { add(it) }
             if (input == null && content == null) previous?.text?.takeIf(String::isNotBlank)?.let { add(it) }
             call.objects("locations").filter { it.visibleToUser() }.mapNotNullTo(this) { it.nonBlank("path") }
-            (content?.diffs ?: previous?.diffs.orEmpty()).mapTo(this) { it.path }
+            val edits = content?.diffs ?: previous?.diffs.orEmpty()
+            edits.mapTo(this) { it.path }
+            // Claude может передать содержимое записи только в diff, без текста в rawInput.
+            if (agent == ChatAgent.CLAUDE && edits.isNotEmpty()) add(writePreview(edits))
         }
         val options = params.objects("options").mapNotNull {
             val optionId = it.nonBlank("optionId") ?: return@mapNotNull null
@@ -344,6 +351,40 @@ internal class AcpConversation {
             ChatOption(optionId, name)
         }.distinctBy { it.value }
         return ChatPermission(id, title, details.distinct().joinToString("\n"), options)
+    }
+
+    private fun writePreview(edits: List<ChatDiff>): String = buildString {
+        for (edit in edits) {
+            if (length >= 24_000) {
+                appendLine(I18n.msg("chat.history.clipped"))
+                break
+            }
+            appendLine(edit.path.take(2048))
+            val partial = edit.before.length > 10_000 || edit.after.length > 10_000
+            var start = 0
+            if (partial) {
+                // На длинном общем префиксе показываем область первого изменения.
+                val bound = minOf(edit.before.length, edit.after.length)
+                while (start < bound && edit.before[start] == edit.after[start]) start++
+                start = (start - 512).coerceAtLeast(0)
+                appendLine(I18n.msg("chat.history.partialDiff"))
+            }
+            fun window(text: String) = text.substring(start, minOf(text.length, start + 10_000))
+            val lines = LineDiff.diff(window(edit.before), window(edit.after), maxCells = 250_000)
+            for (line in LineDiff.collapse(lines)) {
+                if (length + line.text.length > 47_000) {
+                    appendLine(I18n.msg("chat.history.clipped"))
+                    return@buildString
+                }
+                val prefix = when (line.op) {
+                    LineDiff.Op.ADD -> "+ "
+                    LineDiff.Op.DEL -> "- "
+                    LineDiff.Op.KEEP -> "  "
+                    LineDiff.Op.SKIP -> "… "
+                }
+                append(prefix).appendLine(line.text)
+            }
+        }
     }
 
     private fun JsonObject.toolTitle(previous: ChatItem.Tool?) =

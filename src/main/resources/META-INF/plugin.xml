@@ -4,36 +4,51 @@
     <vendor url="https://github.com/xstreamka">XStreamka</vendor>
 
     <description><![CDATA[
-    <p>Manage local Claude Code and Codex sessions in your JetBrains IDE. Browse both agents in one panel or filter by agent. Double-click a session to resume it in the built-in terminal, in a tab next to your files.</p>
+    <p>Manage local Claude Code and Codex sessions in your JetBrains IDE. Browse both agents in one panel or filter by agent. Double-click to resume a session in an editor chat or the built-in terminal. Choose the default for each agent separately in Settings → Tools → CC Sessions. Both start in Terminal mode by default.</p>
     <ul>
       <li>Start a new session, continue a conversation or fork it. Restore open tabs and the sessions panel when you reopen a project.</li>
       <li>Group sessions by day, search conversations, add tags and mark favorites. View transcripts and export them to Markdown.</li>
       <li>Follow session activity and receive notifications in the IDE or on your desktop. Claude Code reports events through an optional hook. Codex status and notifications depend on the events in its local logs.</li>
       <li>For Claude Code, you can also move a session to another project, review edit diffs and open files from the transcript.</li>
     </ul>
+    <p><b>Chat in the editor</b></p>
+    <p>Right-click a session and choose <b>Open in Chat</b> or <b>Open in Terminal</b>. Chat requires a trusted project and a local ACP adapter. CC Sessions looks for <code>claude-agent-acp</code> or <code>codex-acp</code> in the IDE agent cache and on PATH. You can also set an absolute path in settings. JavaScript adapters need Node.js. For WSL projects, install the adapter inside the distribution.</p>
+    <p>Paste images with Ctrl+V, review tool requests and expand command summaries. Available models, Fast mode and usage information depend on the adapter and account. The selected agent processes your prompts and attachments using its configured provider.</p>
     <p><b>Local data and actions</b></p>
     <ul>
-      <li>CC Sessions reads local history from <code>~/.claude/projects</code> and <code>~/.codex/sessions</code> by default. It stores favorites, tags and other local preferences in <code>~/.claude/cc-sessions/meta.json</code>.</li>
+      <li>CC Sessions reads local history from <code>~/.claude/projects</code> and <code>~/.codex/sessions</code> by default. Favorites and tags are stored in <code>~/.claude/cc-sessions/meta.json</code>. Chat preferences are stored locally in the IDE.</li>
       <li>Enabling Claude Code live status backs up <code>settings.json</code>, adds asynchronous hooks and installs a helper under <code>~/.claude/cc-sessions/bin</code>.</li>
-      <li>For Claude Code, renaming or archiving a session writes a title to its transcript, compatible with JetBrains Air. For Codex, names and archive flags set here apply only in CC Sessions.</li>
+      <li>Claude Code archives and session titles are shared with JetBrains Air. Renaming an open Claude chat sets a local alias in CC Sessions. For Codex, names and archive flags set here apply only in CC Sessions.</li>
       <li>Deletion is permanent and requires confirmation. For Claude Code, the plugin removes the transcript and its related files. For Codex, the CLI deletes the selected session and its child sessions.</li>
     </ul>
-    <p>Install the CLI for each agent you want to run. Choose your agents and UI language (English or Russian) in Settings → Tools → CC Sessions.</p>
+    <p>Install the CLI for each agent you want to use in the terminal. Choose your agents and UI language (English or Russian) in Settings → Tools → CC Sessions.</p>
     <p>Unofficial plugin. Independent of Anthropic and OpenAI.</p>
     <hr/>
-    <p>Управляйте локальными сессиями Claude Code и Codex в одной панели JetBrains IDE. Можно показать сессии обоих агентов или выбрать одного. Двойной клик продолжает сессию во встроенном терминале на вкладке рядом с файлами.</p>
+    <p>Управляйте локальными сессиями Claude Code и Codex в одной панели JetBrains IDE. Можно показать сессии обоих агентов или выбрать одного. Двойной клик продолжает сессию в чате рядом с файлами или во встроенном терминале. Режим выбирается отдельно для каждого агента. По умолчанию оба открываются в терминале.</p>
     <ul>
       <li>Начинайте новые сессии, продолжайте диалоги и создавайте ответвления. При открытии проекта плагин может вернуть панель и открытые вкладки.</li>
       <li>Группируйте сессии по дням, ищите по переписке, добавляйте теги и избранное. Историю можно просмотреть и экспортировать в Markdown.</li>
       <li>Следите за ходом работы и получайте уведомления в IDE или на рабочем столе. Для Claude Code можно включить хук. Статусы и уведомления Codex зависят от событий в локальных журналах.</li>
       <li>Для Claude Code также доступны перенос сессий между проектами, просмотр изменений и переход к файлам из транскрипта.</li>
     </ul>
-    <p>Архив и переименование Claude Code совместимы с JetBrains Air. Для Codex эти действия применяются только в CC Sessions. Удаление необратимо и требует подтверждения. Вместе с сессией Codex удаляются её дочерние сессии.</p>
-    <p>Установите CLI нужного агента. Выбрать агентов и язык интерфейса (русский или английский) можно в Settings → Tools → CC Sessions.</p>
+    <p><b>Чат в редакторе</b></p>
+    <p>В контекстном меню сессии выберите «Открыть в чате» или «Открыть в терминале». Для чата нужен доверенный проект и локальный ACP-адаптер. Плагин ищет <code>claude-agent-acp</code> или <code>codex-acp</code> в кеше агентов IDE и в PATH. Можно указать полный путь в настройках. Для адаптеров на JavaScript нужен Node.js. Для проекта в WSL установите адаптер внутри дистрибутива.</p>
+    <p>Вставляйте картинки через Ctrl+V, проверяйте запросы разрешений и раскрывайте списки команд. Выбор модели, режим Fast и сведения о лимитах зависят от адаптера и аккаунта. Сообщения и вложения обрабатывает выбранный агент через настроенного у него провайдера.</p>
+    <p>Архив и названия сессий Claude Code совместимы с JetBrains Air. При переименовании открытого чата Claude меняется только псевдоним в CC Sessions. Для Codex эти действия применяются только в CC Sessions. Удаление необратимо и требует подтверждения. Вместе с сессией Codex удаляются её дочерние сессии.</p>
+    <p>Для работы в терминале установите CLI нужного агента. Выбрать агентов и язык интерфейса (русский или английский) можно в Settings → Tools → CC Sessions.</p>
     <p>Неофициальный плагин, не связан с Anthropic и OpenAI.</p>
     ]]></description>
 
     <change-notes><![CDATA[
+    <p><b>1.5.0 — Editor chat for Claude Code and Codex</b></p>
+    <ul>
+      <li>Start, resume and fork sessions in a chat tab. Choose Chat or Terminal for each agent in Settings → Tools → CC Sessions, or switch from a session’s context menu. Restored tabs keep their mode. Terminal remains the default.</li>
+      <li>Chat uses a local <code>claude-agent-acp</code> or <code>codex-acp</code> adapter. Watch replies stream in, review permission requests and file changes, or stop a turn. If another client holds a session, you can read the transcript or retry.</li>
+      <li>Paste images with Ctrl+V, preview or remove them before sending, and click an image to zoom and pan.</li>
+      <li>Choose a model, reasoning effort and Fast mode when available. CC Sessions remembers your choices per chat. The header shows the account, plan and remaining usage reported by the adapter, with a countdown and local reset time.</li>
+      <li>Commands are grouped and collapsed by default. Live counts and errors stay visible, and the chat remembers whether to show the commands. Warnings have expandable details.</li>
+      <li>Added a loading indicator, theme-aware scrolling and a highlight for the selected agent filter. Claude chats opened in CC Sessions remain visible when SDK sessions are hidden.</li>
+    </ul>
     <p><b>1.4.0</b></p>
     <ul>
       <li>Manage local Codex sessions alongside Claude Code. Filter the list by agent or show both. When both agents are enabled, each new session starts with an agent chooser, regardless of the list filter.</li>

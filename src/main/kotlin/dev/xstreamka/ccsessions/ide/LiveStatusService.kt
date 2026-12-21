@@ -8,6 +8,7 @@ import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.util.concurrency.AppExecutorUtil
 import dev.xstreamka.ccsessions.core.LiveState
+import dev.xstreamka.ccsessions.core.LiveStatus
 import dev.xstreamka.ccsessions.core.CodexIds
 import dev.xstreamka.ccsessions.core.CodexTransitions
 import dev.xstreamka.ccsessions.core.LiveTracker
@@ -28,11 +29,11 @@ class LiveStatusService : Disposable {
     private val polledOnce = HashSet<Path>()
     private val lock = Any()
     private val codex = CodexTransitions()
-    private val approvals = java.util.concurrent.ConcurrentHashMap<String, LiveState>()
-    private var displayedApprovals = emptyMap<String, LiveState>()
+    private val activity = java.util.concurrent.ConcurrentHashMap<String, LiveState>()
+    private var displayedActivity = emptyMap<String, LiveState>()
 
-    internal fun chatApproval(id: String, state: LiveState?) {
-        if (state == null) approvals.remove(id) else approvals[id] = state
+    internal fun chatActivity(id: String, state: LiveState?) {
+        if (state == null) activity.remove(id) else activity[id] = state
     }
     @Volatile private var states: Map<String, LiveState> = emptyMap()
     private var future: ScheduledFuture<*>? = null
@@ -53,8 +54,8 @@ class LiveStatusService : Disposable {
 
     // Восстановление вкладок может начаться между окончанием индексации и ближайшим опросом.
     fun state(sessionId: String): LiveState? = if (CodexIds.isCodex(sessionId)) {
-        if (CcSettings.get().codexEnabled) approvals[sessionId] ?: CodexCatalog.state(sessionId) else null
-    } else states[sessionId]
+        if (CcSettings.get().codexEnabled) activity[sessionId] ?: CodexCatalog.state(sessionId) else null
+    } else activity[sessionId] ?: states[sessionId]
     fun all(): Map<String, LiveState> = states
 
     private fun safePoll(initial: Boolean) {
@@ -86,15 +87,28 @@ class LiveStatusService : Disposable {
                         merged.putAll(runCatching { tracker.snapshot() }.getOrDefault(emptyMap()))
                     }
                 }
+                val overlays = activity.filterKeys(CcSettings.Companion::enabled)
+                if (overlays != displayedActivity) newTracker = true
                 if (settings.codexEnabled) {
                     val stored = CodexCatalog.states()
-                    val requests = approvals.toMap()
-                    if (requests != displayedApprovals) newTracker = true
-                    displayedApprovals = requests
-                    t.addAll(codex.update(stored, System.currentTimeMillis(), requests))
+                    t.addAll(codex.update(stored, System.currentTimeMillis(), overlays.filterKeys(CodexIds::isCodex)))
                     merged.putAll(stored)
-                    merged.putAll(requests)
                 } else codex.clear()
+                // Запрос ACP может опередить хук или прийти без него. Показываем его один раз.
+                if (settings.claudeEnabled) {
+                    t.removeAll { it.after.status == LiveStatus.WAITING_PERMISSION &&
+                        !CodexIds.isCodex(it.after.sessionId) &&
+                        displayedActivity[it.after.sessionId]?.status == LiveStatus.WAITING_PERMISSION }
+                    for ((id, overlay) in overlays) {
+                        if (CodexIds.isCodex(id)) continue
+                        val before = displayedActivity[id] ?: merged[id]
+                        if (before?.status != overlay.status && (overlay.status != LiveStatus.IDLE || id in displayedActivity)) {
+                            t.add(LiveTransition(before, overlay))
+                        }
+                    }
+                }
+                displayedActivity = overlays
+                merged.putAll(overlays)
                 if (merged.keys != states.keys) newTracker = true
                 states = merged
                 t

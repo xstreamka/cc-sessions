@@ -17,6 +17,7 @@ import com.intellij.ui.jcef.JBCefJSQuery
 import com.intellij.ui.scale.JBUIScale
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
+import dev.xstreamka.ccsessions.core.ChatAgent
 import dev.xstreamka.ccsessions.core.ChatHtml
 import dev.xstreamka.ccsessions.core.ChatItem
 import dev.xstreamka.ccsessions.core.jsonString
@@ -38,9 +39,12 @@ import javax.swing.text.DefaultCaret
 import javax.swing.text.PlainDocument
 
 /** Состояние очереди и компоненты принадлежат EDT. Разметку готовит один фоновый поток за раз. */
-internal class CodexChatHistory(private val onCommands: (Boolean) -> Unit) : JPanel(CardLayout()), Disposable {
+internal class CodexChatHistory(
+    private val onCommands: (Boolean) -> Unit,
+    private val agent: ChatAgent = ChatAgent.CODEX,
+) : JPanel(CardLayout()), Disposable {
     private val cards get() = layout as CardLayout
-    private val loader = CodexChatLoader()
+    private val loader = CodexChatLoader(agent)
     private var connecting = true
     private var showCommands = false
     private var attempt = 0L
@@ -235,7 +239,7 @@ internal class CodexChatHistory(private val onCommands: (Boolean) -> Unit) : JPa
         val theme = if (view == null) "" else themeArguments()
         job = app.executeOnPooledThread {
             try {
-                val page = ChatHtml.render(snapshot, previous, plain = view == null, showCommands = expanded)
+                val page = ChatHtml.render(snapshot, previous, plain = view == null, showCommands = expanded, agent = agent)
                 if (closed) return@executeOnPooledThread
                 val update = if (view == null) {
                     val document = PlainDocument().apply { insertString(0, page.text(), null) }

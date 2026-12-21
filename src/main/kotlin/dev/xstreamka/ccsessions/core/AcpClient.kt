@@ -14,7 +14,8 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-internal class AcpSessionInUseException : IOException(I18n.msg("chat.acp.sessionInUse"))
+internal class AcpSessionInUseException(agent: ChatAgent = ChatAgent.CODEX) :
+    IOException(agent.message("chat.acp.sessionInUse"))
 
 /** Один процесс ACP. Обновления и ответы обрабатываются в порядке поступления из stdout. */
 internal class AcpClient(
@@ -23,6 +24,7 @@ internal class AcpClient(
     private val onPermission: (JsonObject, (String?) -> Unit) -> Unit,
     private val onExit: (String) -> Unit,
     private val onUsage: (String, JsonObject) -> Unit = { _, _ -> },
+    private val agent: ChatAgent = ChatAgent.CODEX,
 ) : AutoCloseable {
     private val lock = Any()
     @Volatile var closed = false
@@ -46,7 +48,7 @@ internal class AcpClient(
         try {
             process.errorStream.transferTo(OutputStream.nullOutputStream())
         } catch (_: IOException) {
-            if (!closed && process.isAlive) stop(I18n.msg("chat.acp.readFailed"))
+            if (!closed && process.isAlive) stop(agent.message("chat.acp.readFailed"))
         }
     }
 
@@ -54,7 +56,7 @@ internal class AcpClient(
         try {
             readMessages()
         } catch (_: Exception) {
-            if (!closed) stop(I18n.msg("chat.acp.readFailed"))
+            if (!closed) stop(agent.message("chat.acp.readFailed"))
         }
     }
 
@@ -77,7 +79,7 @@ internal class AcpClient(
             message.addProperty("id", id)
             pending[id] = future
             val timeout = if (timeoutSeconds > 0) timer.schedule({
-                future.completeExceptionally(TimeoutException(I18n.msg("chat.acp.timeout")))
+                future.completeExceptionally(TimeoutException(agent.message("chat.acp.timeout")))
             }, timeoutSeconds, TimeUnit.SECONDS) else null
             future.whenComplete { _, _ ->
                 timeout?.cancel(false)
@@ -85,7 +87,7 @@ internal class AcpClient(
             }
             enqueue(message, future)
             future
-        } ?: CompletableFuture.failedFuture(IOException(I18n.msg("chat.acp.closed")))
+        } ?: CompletableFuture.failedFuture(IOException(agent.message("chat.acp.closed")))
     }
 
     fun notify(method: String, params: JsonObject) = enqueue(call(method, params))
@@ -109,7 +111,7 @@ internal class AcpClient(
         try {
             val bytes = gson.toJson(message).toByteArray(Charsets.UTF_8)
             if (bytes.size > MAX_LINE_BYTES) {
-                val reason = I18n.msg("chat.acp.tooLarge")
+                val reason = agent.message("chat.acp.tooLarge")
                 if (future != null) future.completeExceptionally(IOException(reason)) else stop(reason)
                 return
             }
@@ -120,7 +122,7 @@ internal class AcpClient(
                 flush()
             }
         } catch (_: Exception) {
-            if (!closed) stop(I18n.msg("chat.acp.writeFailed"))
+            if (!closed) stop(agent.message("chat.acp.writeFailed"))
         }
     }
 
@@ -139,7 +141,7 @@ internal class AcpClient(
             for (end in 0..count) {
                 if (end != count && buffer[end] != '\n'.code.toByte()) continue
                 val size = end - start
-                if (line.size() + size > MAX_LINE_BYTES) return stop(I18n.msg("chat.acp.tooLarge"))
+                if (line.size() + size > MAX_LINE_BYTES) return stop(agent.message("chat.acp.tooLarge"))
                 line.write(buffer, start, size)
                 if (end == count) break
                 if (closed) return
@@ -154,7 +156,7 @@ internal class AcpClient(
     private fun receive(line: String) {
         if (line.isBlank()) return
         val message = parseObject(line)
-        if (message == null || message.string("jsonrpc") != "2.0") return stop(I18n.msg("chat.acp.invalid"))
+        if (message == null || message.string("jsonrpc") != "2.0") return stop(agent.message("chat.acp.invalid"))
         val id = message.get("id")
         val method = message.string("method")
         val params = message.obj("params")
@@ -192,15 +194,15 @@ internal class AcpClient(
             if (code == -32600 && error.getAsJsonPrimitive("code").isNumber &&
                 error.obj("data")?.string("reason") == "thread_active_writer"
             ) {
-                future.completeExceptionally(AcpSessionInUseException())
+                future.completeExceptionally(AcpSessionInUseException(agent))
                 return
             }
             val reason = when (code) {
-                null -> I18n.msg("chat.acp.invalid")
-                -32000 -> I18n.msg("chat.acp.auth")
-                -32002 -> I18n.msg("chat.acp.notFound")
-                -32800 -> I18n.msg("chat.acp.cancelled")
-                else -> I18n.msg("chat.acp.rpcError", code.toString())
+                null -> agent.message("chat.acp.invalid")
+                -32000 -> agent.message("chat.acp.auth")
+                -32002 -> agent.message("chat.acp.notFound")
+                -32800 -> agent.message("chat.acp.cancelled")
+                else -> agent.message("chat.acp.rpcError", code.toString())
             }
             future.completeExceptionally(IOException(reason))
         }
@@ -237,9 +239,9 @@ internal class AcpClient(
         get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
 
     private fun exitReason(): String = try {
-        I18n.msg("chat.acp.exit", process.exitValue().toString())
+        agent.message("chat.acp.exit", process.exitValue().toString())
     } catch (_: IllegalThreadStateException) {
-        I18n.msg("chat.acp.disconnected")
+        agent.message("chat.acp.disconnected")
     }
 
     override fun close() = stop(null)
@@ -259,7 +261,7 @@ internal class AcpClient(
             monitor.execute(::terminate)
             monitor.shutdown()
             val remaining = synchronized(lock) { pending.values.toList().also { pending.clear() } }
-            val failure = IOException(reason ?: I18n.msg("chat.acp.closed"))
+            val failure = IOException(reason ?: agent.message("chat.acp.closed"))
             remaining.forEach { it.completeExceptionally(failure) }
             if (reason != null) runCatching { onExit(reason) }
         }

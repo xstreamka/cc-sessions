@@ -1,6 +1,7 @@
 package dev.xstreamka.ccsessions.ide
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.service
 import com.intellij.openapi.components.serviceIfCreated
 import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.logger
@@ -69,6 +70,10 @@ object CcRestore {
         // Снимок до того, как восстановленные вкладки начнут записываться снова
         val sessionIds = tabs.sessions()
         val transcriptIds = tabs.transcripts()
+        // Вкладки предыдущей версии могли ещё не иметь сохранённых настроек.
+        for (id in sessionIds) {
+            if (tabs.isChat(id) && !CodexIds.isCodex(id)) service<CodexChatPreferences>().rememberClaudeChat(id)
+        }
         if (!CcSettings.get().restoreOnStartup) {
             forget(project, tabs, sessionIds, transcriptIds)
             return

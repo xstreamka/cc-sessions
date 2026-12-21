@@ -13,6 +13,7 @@ import com.intellij.ui.components.panels.VerticalLayout
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.WrapLayout
+import dev.xstreamka.ccsessions.core.ChatAgent
 import dev.xstreamka.ccsessions.core.ChatImage
 import dev.xstreamka.ccsessions.core.ChatOption
 import dev.xstreamka.ccsessions.core.ChatPermission
@@ -61,8 +62,9 @@ internal class CodexChatPanel(
     onRefreshUsage: () -> Unit = {},
     private val onTranscript: () -> Unit = {},
     onCommands: (Boolean) -> Unit = {},
+    agent: ChatAgent = ChatAgent.CODEX,
 ) : JPanel(BorderLayout()), Disposable {
-    private val history = CodexChatHistory(onCommands)
+    private val history = CodexChatHistory(onCommands, agent)
     private val accountBar = CodexUsageBar(onRefreshUsage).apply { isVisible = false }
     private val input = ChatInput().styled().apply {
         rows = 2
@@ -77,7 +79,7 @@ internal class CodexChatPanel(
     private val effort = Selector(CcBundle.message("chat.panel.effort"))
     private val fast = JBCheckBox(CcBundle.message("chat.panel.fast")).apply {
         isVisible = false
-        toolTipText = CcBundle.message("chat.panel.fast.hint")
+        toolTipText = CcBundle.message(if (agent == ChatAgent.CLAUDE) "chat.panel.fast.hint.claude" else "chat.panel.fast.hint")
     }
     private val send = JButton(CcBundle.message("chat.panel.send"))
     private val stop = JButton(CcBundle.message("chat.panel.stop")).apply { isVisible = false }
@@ -170,7 +172,7 @@ internal class CodexChatPanel(
         status.border = JBUI.Borders.emptyLeft(8)
         fast.isOpaque = false
         send.toolTipText = CcBundle.message("chat.panel.keys")
-        input.emptyText.text = CcBundle.message("chat.panel.prompt")
+        input.emptyText.text = CcBundle.message(if (agent == ChatAgent.CLAUDE) "chat.panel.prompt.claude" else "chat.panel.prompt")
         input.toolTipText = CcBundle.message("chat.panel.keys")
         input.accessibleContext.accessibleName = input.emptyText.text
         input.inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.SHIFT_DOWN_MASK), DefaultEditorKit.insertBreakAction)

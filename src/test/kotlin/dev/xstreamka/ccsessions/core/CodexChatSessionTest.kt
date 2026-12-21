@@ -38,6 +38,34 @@ class CodexChatSessionTest {
         assertTrue("Unexpected state: ${chat.state().phase} ${chat.state().error}", f())
     }
 
+    @Test fun chatProvidesStatusWhenClaudeHooksAreNotInstalled() {
+        val active = ChatState(phase = ChatPhase.RUNNING)
+        assertNull(active.liveOverlay(false))
+        assertEquals(LiveStatus.WORKING, active.liveOverlay(true))
+        val asking = active.copy(permission = ChatPermission("1", "Write", "text", emptyList()))
+        assertEquals(LiveStatus.WAITING_PERMISSION, asking.liveOverlay(true))
+        assertEquals(LiveStatus.WAITING_PERMISSION, asking.liveOverlay(false))
+        val ready = active.copy(phase = ChatPhase.READY)
+        assertEquals(LiveStatus.IDLE, ready.liveOverlay(true))
+        assertNull(ready.liveOverlay(false))
+        assertNull(ready.copy(phase = ChatPhase.FAILED, sessionInUse = true).liveOverlay(true))
+    }
+
+    @Test fun claudeWriterConflictDuringTurnNeedsReconnect() {
+        chat = CodexChatSession(pool, { ChatLaunch(fake, "/mock") }, id, false, agent = ChatAgent.CLAUDE) {}
+        chat.start()
+        fake.reply(fake.read("initialize"), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""")
+        fake.reply(fake.read("session/load"), "{}")
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.send("request"))
+        val req = fake.read("session/prompt")
+        fake.write("""{"jsonrpc":"2.0","id":${req.get("id")},"error":{"code":-32600,"data":{"reason":"thread_active_writer"}}}""")
+        until { chat.state().phase != ChatPhase.RUNNING }
+        assertTrue(chat.state().sessionInUse)
+        assertEquals(ChatPhase.FAILED, chat.state().phase)
+        assertFalse(chat.send("retry without reconnect"))
+    }
+
     @Test fun imagePromptsIncludeNativeBlocksWithOrWithoutText() {
         start(images = true)
         fake.reply(fake.read("session/new"), """{"sessionId":"$id"}""")
@@ -332,6 +360,78 @@ class CodexChatSessionTest {
         chat.setCommandsVisible(false)
         assertEquals(ChatChoices(), store.read(id))
         assertFalse(chat.state().showCommands)
+    }
+
+    @Test fun claudeSettingsUseNativeIdsWithIndependentStorageAndNoPermissionChanges() {
+        val store = Choices()
+        store.update(id) { ChatChoices("codex-model", "xhigh", "off", true) }
+        fun load(agent: Agent): JsonObject {
+            chat = CodexChatSession(pool, { ChatLaunch(agent, "/mock") }, id, false, store, ChatAgent.CLAUDE) {}
+            chat.start()
+            val init = agent.read("initialize")
+            val caps = init.obj("params")!!.obj("clientCapabilities")!!
+            assertNotNull(caps.obj("session")!!.obj("notices"))
+            agent.reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}}}""")
+            val params = agent.read("session/load")
+            assertEquals(id, params.obj("params")!!.str("sessionId"))
+            return params
+        }
+        fun options(effort: String, fast: String) = """{"configOptions":[
+            {"id":"model","type":"select","currentValue":"opus","options":[{"value":"opus"}]},
+            {"id":"effort","type":"select","category":"thought_level","currentValue":"$effort","options":[{"value":"low"},{"value":"high"}]},
+            {"id":"fast","type":"select","category":"speed","currentValue":"$fast","options":[{"value":"on"},{"value":"off"}]},
+            {"id":"mode","type":"select","currentValue":"default","options":[{"value":"default"},{"value":"other"}]}
+        ]}""".lineSequence().joinToString("")
+        val first = load(fake)
+        assertFalse(first.obj("params")!!.has("configOptions"))
+        fake.reply(first, options("low", "off"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertFalse(chat.state().showCommands)
+        assertEquals("off", chat.state().config.speed?.current)
+        chat.setCommandsVisible(true)
+        chat.configure("mode", "other")
+        chat.configure("effort", "high")
+        val effort = fake.read("session/set_config_option")
+        assertEquals("effort", effort.obj("params")!!.str("configId"))
+        fake.reply(effort, options("high", "off"))
+        until { chat.state().phase == ChatPhase.READY }
+        chat.configure("fast", "fast")
+        val fast = fake.read("session/set_config_option")
+        assertEquals("fast", fast.obj("params")!!.str("configId"))
+        assertEquals("on", fast.obj("params")!!.str("value"))
+        fake.reply(fast, options("high", "on"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals("fast", chat.state().config.speed?.current)
+        assertEquals(ChatChoices(null, "high", "fast", true), store.read("claude:$id"))
+        assertEquals(ChatChoices("codex-model", "xhigh", "off", true), store.read(id))
+        chat.close()
+        val next = Agent()
+        val request = load(next)
+        val saved = request.obj("params")!!.arr("configOptions")!!.map {
+            it.asJsonObject.str("configId") to it.asJsonObject.str("value")
+        }
+        assertEquals(listOf("effort" to "high", "fast" to "on"), saved)
+        next.reply(request, options("high", "on"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.state().showCommands)
+        chat.configure("fast", "off")
+        val off = next.read("session/set_config_option")
+        assertEquals("off", off.obj("params")!!.str("value"))
+        next.reply(off, options("high", "off"))
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals("off", store.read("claude:$id").speed)
+    }
+
+    @Test fun claudeAdapterErrorUsesItsOwnName() {
+        chat = CodexChatSession(pool, { ChatLaunch(fake, "/mock") }, id, false, agent = ChatAgent.CLAUDE) {}
+        chat.start()
+        fake.reply(fake.read("initialize"), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""")
+        val request = fake.read("session/load")
+        fake.write("""{"jsonrpc":"2.0","id":${request.get("id")},"error":{"code":-32000,"message":"private"}}""")
+        until { chat.state().phase == ChatPhase.FAILED }
+        val error = requireNotNull(chat.state().error)
+        assertTrue("Claude" in error)
+        assertFalse("Codex" in error || "private" in error)
     }
 
     @Test fun reloadAppliesConfirmedChoicesEvenBeforeTheFirstPrompt() {

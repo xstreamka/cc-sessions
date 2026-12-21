@@ -25,6 +25,8 @@ class CodexAcpLauncherTest {
     private val wsl by lazy { ClaudePaths.forWsl("Test Linux", folder.newFolder("linux").toPath(), "/home/test user") }
     private val windows = File.separatorChar == '\\'
     private val adapterName = if (windows) "codex-acp.exe" else "codex-acp"
+    private val claudeName = if (windows) "claude-agent-acp.exe" else "claude-agent-acp"
+    private val claudeEntry = "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
     private val nodeName = if (windows) "node.exe" else "node"
 
     private fun file(path: Path, executable: Boolean = true): Path {
@@ -40,15 +42,146 @@ class CodexAcpLauncherTest {
     private fun launch(
         adapter: String = "", cli: String = "codex", path: String = bin.toString(),
         paths: ClaudePaths = local, cwd: String = if (paths.isWsl) "/work & test" else project.toString(),
-        windowsHost: Boolean = windows, projectRoot: String = cwd,
+        windowsHost: Boolean = windows, projectRoot: String = cwd, agent: ChatAgent = ChatAgent.CODEX,
     ): ProcessBuilder {
         val env = mapOf(
             "PATH" to path, "CODEX_HOME" to home.resolve("custom profile").toString(),
             "CODEX_PATH" to "inherited", "APP_SERVER_LOGS" to "debug", "DEBUG" to "*",
             "NODE_OPTIONS" to "--inspect", "INITIAL_AGENT_MODE" to "override",
+            "CLAUDE_CODE_EXECUTABLE" to "inherited", "CLAUDE_CONFIG_DIR" to "other",
+            "CLAUDE_AGENT_LOGS" to "logs", "CLAUDE_AGENT_ACP_PROTOCOL" to "v2",
             "WSLENV" to "CODEX_HOME/p:CODEX_PATH/p:PATH/l",
         )
-        return CodexAcpLauncher.builder(system, adapter, cli, paths, cwd, env, home, windowsHost, projectRoot)
+        return CodexAcpLauncher.builder(system, adapter, cli, paths, cwd, env, home, windowsHost, projectRoot, agent)
+    }
+
+    @Test fun ordinaryClaudeLoginKeepsTheDefaultProfileLocation() {
+        file(bin.resolve(claudeName))
+        val pb = CodexAcpLauncher.builder(system, "", "claude", local, project.toString(),
+            mapOf("PATH" to bin.toString()), home, windows, agent = ChatAgent.CLAUDE)
+        assertNull(pb.environment()["CLAUDE_CONFIG_DIR"])
+    }
+
+    @Test fun claudeUsesNewestIdePackageAndBundledCliWithSelectedProfile() {
+        cache("99.0.0")
+        val agents = system.resolve("acp-agents/claude-acp")
+        file(agents.resolve("0.99.0/$claudeEntry"), false)
+        val script = file(agents.resolve("0.118.1/$claudeEntry"), false)
+        Files.createDirectories(agents.resolve("0.119.0"))
+        file(bin.resolve(claudeName))
+        val node = file(bin.resolve(nodeName))
+        val paths = ClaudePaths(home.resolve("custom & profile"))
+        for (cli in listOf("", "claude")) {
+            val process = launch(cli = cli, paths = paths, agent = ChatAgent.CLAUDE)
+            assertEquals(listOf(node.toString(), script.toString()), process.command())
+            assertEquals(project.toFile(), process.directory())
+            assertFalse(process.redirectErrorStream())
+            val env = process.environment()
+            assertEquals(paths.configDir.toString(), env["CLAUDE_CONFIG_DIR"])
+            assertNull(env["CLAUDE_AGENT_ACP_PROTOCOL"])
+            for (key in listOf("CLAUDE_CODE_EXECUTABLE", "CLAUDE_AGENT_LOGS", "CODEX_PATH", "CODEX_HOME",
+                "APP_SERVER_LOGS", "NODE_OPTIONS")) assertNull(key, env[key])
+        }
+    }
+
+    @Test fun claudePathFallbackAndManualOverrideKeepCliOutOfArguments() {
+        cache("1.0.0")
+        file(bin.resolve(adapterName))
+        val failure = assertThrows(IllegalStateException::class.java) {
+            launch(cli = "claude", agent = ChatAgent.CLAUDE)
+        }
+        assertEquals(I18n.msg("chat.launch.claude.adapter"), failure.message)
+        val acp = file(bin.resolve(claudeName))
+        val cli = file(bin.resolve("my & cli.exe"))
+        val process = launch(cli = cli.toString(), agent = ChatAgent.CLAUDE)
+        assertEquals(listOf(acp.toString()), process.command())
+        assertEquals(cli.toString(), process.environment()["CLAUDE_CODE_EXECUTABLE"])
+        val script = file(bin.resolve("my & adapter.js"), false)
+        assertEquals(I18n.msg("chat.launch.claude.node"), assertThrows(IllegalStateException::class.java) {
+            launch(script.toString(), "claude", agent = ChatAgent.CLAUDE)
+        }.message)
+        val node = file(bin.resolve(nodeName))
+        val manual = launch(script.toString(), "claude", agent = ChatAgent.CLAUDE)
+        assertEquals(listOf(node.toString(), script.toString()), manual.command())
+    }
+
+    @Test fun claudeRejectsRelativeProfileProjectToolsAndCommandLines() {
+        val good = file(bin.resolve(claudeName))
+        val bad = file(project.resolve("tools/$claudeName"))
+        val cwd = Files.createDirectories(project.resolve("src")).toString()
+        for (value in listOf("claude --version", "$good --flag", "codex", bad.toString())) {
+            assertThrows(IllegalArgumentException::class.java) {
+                launch(value, "claude", cwd = cwd, projectRoot = project.toString(), agent = ChatAgent.CLAUDE)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                launch(cli = value, cwd = cwd, projectRoot = project.toString(), agent = ChatAgent.CLAUDE)
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            launch(cli = "claude", paths = ClaudePaths(Path.of(".claude")), agent = ChatAgent.CLAUDE)
+        }
+    }
+
+    @Test fun claudeNpmLinkResolvesToScriptButProjectLinksCannotSupplyTools() {
+        assumeTrue(!windows)
+        val npm = Files.createDirectories(bin.resolve("node_modules/.bin"))
+        val script = file(bin.resolve(claudeEntry))
+        Files.createSymbolicLink(npm.resolve(claudeName), npm.relativize(script))
+        Files.createSymbolicLink(npm.resolve("node"), file(project.resolve("node")))
+        val cli = Files.createSymbolicLink(npm.resolve("claude"), file(project.resolve("cli")))
+        val node = file(home.resolve(".nvm/versions/node/v22.12.0/bin/node"))
+        val process = launch(cli = "claude", path = npm.toString(), agent = ChatAgent.CLAUDE)
+        assertEquals(listOf(node.toString(), script.toString()), process.command())
+        val failure = assertThrows(IllegalArgumentException::class.java) {
+            launch(cli = cli.toString(), path = npm.toString(), agent = ChatAgent.CLAUDE)
+        }
+        assertEquals(I18n.msg("chat.launch.claude.cli"), failure.message)
+    }
+
+    @Test fun claudeWindowsNpmShimUsesNodeAndIgnoresMixedCaseOverrides() {
+        val shim = file(bin.resolve("claude-agent-acp.cmd"), false)
+        val script = file(bin.resolve(claudeEntry), false)
+        val node = file(bin.resolve("node.exe"))
+        val env = mapOf("Path" to bin.toString(), "Claude_Code_Executable" to "override",
+            "Claude_Config_Dir" to "other", "Claude_Agent_Logs" to "logs")
+        for (adapter in listOf("", shim.toString())) {
+            val process = CodexAcpLauncher.builder(system, adapter, "claude", local, project.toString(),
+                env, home, true, agent = ChatAgent.CLAUDE)
+            assertEquals(listOf(node.toString(), script.toString()), process.command())
+            assertEquals(local.configDir.toString(), process.environment()["CLAUDE_CONFIG_DIR"])
+            assertFalse(process.environment().values.any { it in listOf("override", "other", "logs") })
+        }
+    }
+
+    @Test fun claudeWslUsesOnlyLinuxAdapterAndSelectedLinuxProfile() {
+        file(system.resolve("acp-agents/claude-acp/0.118.1/$claudeEntry"), false)
+        file(bin.resolve(claudeName))
+        val linux = wsl.wsl!!.root
+        val paths = ClaudePaths(linux.resolve("home/test user/custom profile"), wsl.wsl)
+        file(linux.resolve("usr/bin/claude-agent-acp"), false)
+        val process = launch(cli = "claude", paths = paths, agent = ChatAgent.CLAUDE)
+        val args = process.command()
+        assertEquals("/usr/bin/claude-agent-acp", args.last())
+        assertTrue("CLAUDE_CONFIG_DIR=/home/test user/custom profile" in args)
+        assertTrue(args.windowed(2).contains(listOf("-u", "CLAUDE_CODE_EXECUTABLE")))
+        assertTrue(args.none { it.startsWith("CLAUDE_CODE_EXECUTABLE=") || it.startsWith("CODEX_HOME=") })
+        for (key in listOf("CLAUDE_CODE_EXECUTABLE", "CLAUDE_CONFIG_DIR", "CLAUDE_AGENT_LOGS", "WSLENV")) {
+            assertNull(process.environment()[key])
+        }
+        val cli = "/opt/tools/my cli"
+        file(linux.resolve(cli.drop(1)), false)
+        file(linux.resolve("opt/tools/index.js"), false)
+        file(linux.resolve("usr/bin/node"), false)
+        val manual = CodexAcpLauncher.builder(system, "/opt/tools/index.js", cli, wsl, "/work & test",
+            agent = ChatAgent.CLAUDE).command()
+        assertEquals(listOf("/usr/bin/node", "/opt/tools/index.js"), manual.takeLast(2))
+        assertTrue("CLAUDE_CODE_EXECUTABLE=$cli" in manual)
+        assertTrue("CLAUDE_CONFIG_DIR=/home/test user/.claude" in manual)
+        for (profile in listOf(home, linux.resolve("mnt/c/profile"))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                launch(cli = "claude", paths = ClaudePaths(profile, wsl.wsl), agent = ChatAgent.CLAUDE)
+            }
+        }
     }
 
     @Test fun explicitBinaryWinsAndCliIsOnlyAnEnvironmentValue() {

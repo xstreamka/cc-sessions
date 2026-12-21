@@ -11,6 +11,7 @@ import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.Separator
 import com.intellij.openapi.actionSystem.UiDataProvider
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileEditorManagerEvent
 import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.project.DumbAwareAction
@@ -83,6 +84,7 @@ class SessionsPanel(
     private val toolWindow: ToolWindow,
 ) : SimpleToolWindowPanel(true, true), Disposable {
 
+    private val chatPreferences = service<CodexChatPreferences>()
     private val service = SessionsService.get(project)
     private val model = CollectionListModel<SessionListItem>()
     private val list = SessionsList()
@@ -126,7 +128,7 @@ class SessionsPanel(
         val group = ButtonGroup()
         providerBar.border = JBUI.Borders.emptyTop(4)
         providerButtons = mapOf("all" to null, "claude" to CcIcons.Claude, "codex" to CcIcons.Codex).mapValues { (id, icon) ->
-            JToggleButton(CcBundle.message("panel.provider.$id"), icon).apply {
+            ProviderFilterButton(CcBundle.message("panel.provider.$id"), icon).apply {
                 margin = JBUI.insets(2, 4)
                 iconTextGap = JBUI.scale(4)
                 addActionListener {
@@ -340,7 +342,7 @@ class SessionsPanel(
         val launcher = TerminalLauncher.get(project)
         val candidates = service.sessions.asSequence()
             .filter { if (it.isCodex) showCodex else showClaude }
-            .filter { !(st.hideSdkSessions && it.isSdk) }
+            .filter { chatPreferences.passesSdkFilter(it, st.hideSdkSessions) }
             .map { s -> SessionRow(s, meta[s.id] ?: SessionMeta(), live[s.id], ownTab = launcher.hasOpenTab(s.id)) }
             .filter { !st.favoritesOnly || it.meta.favorite }
             .toList()

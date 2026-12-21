@@ -26,6 +26,7 @@ import com.intellij.terminal.frontend.toolwindow.TerminalToolWindowTabsManager
 import com.intellij.ui.content.ContentManager
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.messages.Topic
+import dev.xstreamka.ccsessions.core.ChatAgent
 import dev.xstreamka.ccsessions.core.CodexCommand
 import dev.xstreamka.ccsessions.core.CodexIds
 import dev.xstreamka.ccsessions.core.LiveState
@@ -89,7 +90,7 @@ class TerminalLauncher(private val project: Project) : Disposable {
         for ((oldId, tab) in tabs.entries.toList()) {
             if (CodexIds.isCodex(oldId) || !isAlive(tab)) continue
             val newId = SessionHandoff.successor(oldId, states, tabs.keys) ?: continue
-            if (CodexIds.isCodex(newId)) continue
+            if (CodexIds.isCodex(newId) || CodexChats.find(project, newId) != null) continue
             if (!tabs.remove(oldId, tab)) continue
             tabs[newId] = tab
             editorFiles.remove(oldId)?.let { editorFiles[newId] = it }
@@ -150,35 +151,41 @@ class TerminalLauncher(private val project: Project) : Disposable {
      * true — вкладку не создаём.
      */
     fun resume(
-        s: SessionSummary, alias: String?, skip: (() -> Boolean)? = null, chat: Boolean = CcSettings.get().codexChat,
+        s: SessionSummary, alias: String?, skip: (() -> Boolean)? = null, chat: Boolean = CcSettings.chatFor(s),
     ) {
         if (focus(s.id)) return
+        // До выполнения invokeLater сессию могли открыть в другом окне IDE или начать удалять.
+        val skipResume = { skip?.invoke() == true || SessionActions.deleting(s.id) || focusInOtherProject(s.id) }
         if (s.isCodex || s.id.startsWith("codex-")) {
-            // До выполнения invokeLater сессию могли открыть в другом окне IDE.
-            val skipResume = { skip?.invoke() == true || focusInOtherProject(s.id) }
             if (s.isCodex && chat) return CodexChats.get(project).open(s, alias, fork = false, skipResume)
             return launchCodex(s, alias, skip = skipResume)
         }
         val st = CcSettings.get()
         if (!st.claudeEnabled) return
+        if (chat) return CodexChats.get(project).open(s, alias, fork = false, skipResume)
         val cmd = Shell.claude(st.claudeCommand.orEmpty(), st.resumeArgs.orEmpty(), listOf("--resume", s.id))
-        launch(s.id, workDirFor(s), tabTitle(alias ?: s.title), cmd, skip)
+        launch(s.id, workDirFor(s), tabTitle(alias ?: s.title), cmd, skipResume)
     }
 
     /** Ответвить сессию: новая копия с новым ID, оригинал не меняется. */
-    fun fork(s: SessionSummary, alias: String?, chat: Boolean = CcSettings.get().codexChat) {
+    fun fork(s: SessionSummary, alias: String?, chat: Boolean = CcSettings.chatFor(s)) {
         if (s.isCodex && chat) return CodexChats.get(project).open(s, alias, fork = true, skip = null)
         if (s.isCodex || s.id.startsWith("codex-")) return launchCodex(s, alias, fork = true)
         val st = CcSettings.get()
         if (!st.claudeEnabled) return
+        val skipFork = { SessionActions.deleting(s.id) }
+        if (chat) return CodexChats.get(project).open(s, alias, fork = true, skipFork)
         val cmd = Shell.claude(st.claudeCommand.orEmpty(), st.resumeArgs.orEmpty(), listOf("--resume", s.id, "--fork-session"))
-        launch(null, workDirFor(s), tabTitle("⑂ " + (alias ?: s.title)), cmd)
+        launch(null, workDirFor(s), tabTitle("⑂ " + (alias ?: s.title)), cmd, skipFork)
     }
 
-    /** Новая сессия с заранее известным ID — так вкладка сразу связана с сессией. */
-    fun newSession(name: String?) {
+    /** Для терминала задаём ID сразу, в чате его выдаёт адаптер. */
+    fun newSession(name: String?, chat: Boolean = CcSettings.get().claudeChat) {
         val st = CcSettings.get()
         if (!st.claudeEnabled) return
+        if (chat) return CodexChats.get(project).open(
+            null, name?.trim()?.takeIf { it.isNotEmpty() }, fork = false, skip = null, agent = ChatAgent.CLAUDE,
+        )
         val id = UUID.randomUUID().toString()
         val args = mutableListOf("--session-id", id)
         if (!name.isNullOrBlank()) args += listOf("-n", name.trim())
@@ -252,7 +259,8 @@ class TerminalLauncher(private val project: Project) : Disposable {
         for (other in ProjectManager.getInstance().openProjects) {
             if (other === project || other.isDisposed) continue
             if (other.serviceIfCreated<TerminalLauncher>()?.focus(sessionId) == true) {
-                CcData.notify(project, "CC Sessions", CcBundle.message("chat.otherProject"))
+                val key = if (CodexIds.isCodex(sessionId)) "chat.otherProject" else "chat.claude.otherProject"
+                CcData.notify(project, "CC Sessions", CcBundle.message(key))
                 return true
             }
         }
@@ -333,7 +341,7 @@ class TerminalLauncher(private val project: Project) : Disposable {
             if (project.isDisposed || skip?.invoke() == true) return@invokeLater
             val settings = CcSettings.get()
             if (!(if (codex) settings.codexEnabled else settings.claudeEnabled)) return@invokeLater
-            if (codex && sessionId != null && focus(sessionId)) return@invokeLater
+            if (sessionId != null && focus(sessionId)) return@invokeLater
             var registered = false
             try {
                 val dir = workDir?.takeIf { Files.isDirectory(Paths.get(it)) } ?: project.basePath
