@@ -2,28 +2,26 @@ package dev.xstreamka.ccsessions.core
 
 import java.io.File
 import java.io.IOException
-import java.lang.module.ModuleDescriptor.Version
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 
+internal val agentVersionDirectory = Regex("""v?\d+(?:\.\d+)*(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?""")
+
 /** Готовит запуск в фоне. Потоки ACP и диагностики должны оставаться раздельными. */
 internal object CodexAcpLauncher {
     private class AdapterSpec(
-        val defaultCli: String, val command: String, val cliVariable: String, val messagePrefix: String,
+        val defaultCli: String, val tool: AgentTool, val cliVariable: String, val messagePrefix: String,
     ) {
-        val cache = "acp-agents/$defaultCli-acp"
-        val entry = "node_modules/@agentclientprotocol/$command/dist/index.js"
+        val command = tool.pkg.substringAfterLast('/')
         fun errorText(key: String) = I18n.msg("$messagePrefix.$key")
     }
 
-    private val codex = AdapterSpec("codex", "codex-acp", "CODEX_PATH", "chat.launch")
-    private val claude = AdapterSpec("claude", "claude-agent-acp", "CLAUDE_CODE_EXECUTABLE", "chat.launch.claude")
+    private val codex = AdapterSpec("codex", AgentTool.CODEX_ACP, "CODEX_PATH", "chat.launch")
+    private val claude = AdapterSpec("claude", AgentTool.CLAUDE_ACP, "CLAUDE_CODE_EXECUTABLE", "chat.launch.claude")
 
-    private val version = Regex("""v?\d+(?:\.\d+)*(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?""")
     private val windowsBinary = Regex("""\.(exe|com|bat|cmd|ps1)$""", RegexOption.IGNORE_CASE)
     private val windowsDrive = Regex("""^/mnt/[a-z](/|$)""", RegexOption.IGNORE_CASE)
-    private val jsExtension = Regex("""\.[cm]?js$""", RegexOption.IGNORE_CASE)
 
     // APP_SERVER_LOGS включает запись всего обмена с CLI. CODEX_PATH отключает встроенный CLI.
     private val excluded = setOf(
@@ -70,15 +68,13 @@ internal object CodexAcpLauncher {
             return process.command(wslCommand(paths, workDir, projectRoot, adapter, customCli, spec))
         }
 
-        fun directory(path: String) = requireNotNull(absolute(path)?.takeIf { Files.isDirectory(it) }) {
+        fun directory(path: String) = requireNotNull(absolute(path)?.takeIf { Files.isDirectory(it) && it.real() != null }) {
             I18n.msg("chat.launch.cwd")
         }
         val cwd = directory(workDir)
-        val tools = Tools(setOf(cwd, directory(projectRoot)), windows, spec)
+        val tools = AgentEnvironment(systemDir, userHome, child, windows, listOf(cwd, directory(projectRoot)))
         val separator = if (windows) ";" else ":"
-        val dirs = child["PATH"].orEmpty().split(separator).mapNotNull {
-            absolute(if (windows) it.removeSurrounding("\"") else it)
-        }.filter { tools.trusted(it) && Files.isDirectory(it) }
+        val dirs = tools.binDirs
         // Пустой PATH на Unix разрешает поиск в текущем каталоге.
         if (dirs.isEmpty()) child.remove("PATH") else child["PATH"] = dirs.joinToString(separator)
         if (agent == ChatAgent.CLAUDE) {
@@ -100,22 +96,16 @@ internal object CodexAcpLauncher {
             }.toString()
         }
 
+        val resolved = ChatAgentUpdates.resolve(tools, spec.tool, adapter)
         val entry = if (adapter.isNotBlank()) {
-            requireNotNull(absolute(adapter)?.let(tools::adapter)) { spec.errorText("adapter") }
+            requireNotNull(resolved) { spec.errorText("adapter") }
         } else {
-            tools.newest(systemDir.resolve(spec.cache), spec.entry, tools::readable)
-                ?: dirs.firstNotNullOfOrNull { dir ->
-                    if (windows) tools.adapter(dir.resolve("${spec.command}.exe"))
-                        ?: tools.adapter(dir.resolve("${spec.command}.cmd"))
-                    else tools.adapter(dir.resolve(spec.command))
-                } ?: error(spec.errorText("adapter"))
+            checkNotNull(resolved) { spec.errorText("adapter") }
         }
         process.directory(cwd.toFile())
-        if (!jsExtension.containsMatchIn(entry.toString())) return process.command(entry.toString())
+        if (!ChatAgentUpdates.isScript(entry.toString())) return process.command(entry.toString())
 
-        val nodeName = if (windows) "node.exe" else "node"
-        val node = dirs.firstNotNullOfOrNull { it.resolve(nodeName).takeIf(tools::executable) }
-            ?: tools.newest(userHome.resolve(".nvm/versions/node"), "bin/$nodeName", tools::executable)
+        val node = tools.node()
             ?: error(spec.errorText("node"))
         return process.command(node.toString(), entry.toString())
     }
@@ -130,54 +120,6 @@ internal object CodexAcpLauncher {
         toRealPath()
     } catch (_: IOException) {
         null
-    }
-
-    private class Tools(roots: Set<Path>, private val windows: Boolean, private val spec: AdapterSpec) {
-        // Сессия может быть открыта в подкаталоге проекта или вообще вне него.
-        private val blocked = roots.flatMap {
-            listOf(it.normalize(), requireNotNull(it.real()) { I18n.msg("chat.launch.cwd") })
-        }.toSet()
-
-        // Исключаем файлы из обоих каталогов и ссылки на них из доверенных каталогов.
-        private fun trustedTarget(path: Path): Path? {
-            if (!path.isAbsolute || blocked.any(path.normalize()::startsWith)) return null
-            return path.real()?.takeUnless { blocked.any(it::startsWith) }
-        }
-
-        fun trusted(path: Path) = trustedTarget(path) != null
-
-        fun readable(path: Path) = trusted(path) && Files.isRegularFile(path) && Files.isReadable(path)
-
-        private fun binary(path: Path) = (!windows || path.toString().endsWith(".exe", true)) &&
-            Files.isRegularFile(path) && Files.isExecutable(path)
-
-        fun executable(path: Path) = trusted(path) && binary(path)
-
-        fun adapter(path: Path): Path? {
-            val target = trustedTarget(path) ?: return null
-            if (!Files.isRegularFile(target)) return null
-            // npm создаёт обёртку для cmd.exe в Windows и ссылку на index.js в Unix.
-            return when {
-                windows && path.fileName.toString().equals("${spec.command}.cmd", true) ->
-                    path.resolveSibling(spec.entry).takeIf(::readable)
-                jsExtension.containsMatchIn(path.toString()) -> path.takeIf { Files.isReadable(it) }
-                !windows && jsExtension.containsMatchIn(target.toString()) -> target.takeIf { Files.isReadable(it) }
-                else -> path.takeIf(::binary)
-            }
-        }
-
-        fun newest(root: Path, relative: String, usable: (Path) -> Boolean): Path? {
-            if (!trusted(root) || !Files.isDirectory(root)) return null
-            return try {
-                Files.list(root).use { dirs ->
-                    dirs.iterator().asSequence().filter { version.matches(it.fileName.toString()) }
-                        .sortedByDescending { Version.parse(it.fileName.toString().removePrefix("v")) }
-                        .map { it.resolve(relative) }.firstOrNull(usable)
-                }
-            } catch (_: IOException) {
-                null
-            }
-        }
     }
 
     private fun wslCommand(
@@ -230,7 +172,7 @@ internal object CodexAcpLauncher {
             add(profile)
             if (cliPath != null) add("${spec.cliVariable}=$cliPath")
             // Передаём проверенные абсолютные пути, чтобы Linux не повторял поиск по PATH.
-            if (jsExtension.containsMatchIn(entry) || jsExtension.containsMatchIn(adapter)) {
+            if (ChatAgentUpdates.isScript(entry) || ChatAgentUpdates.isScript(adapter)) {
                 add(checkNotNull(onPath("node")) { spec.errorText("node") })
             }
             add(entry)

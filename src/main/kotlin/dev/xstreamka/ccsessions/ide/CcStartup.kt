@@ -28,6 +28,7 @@ import java.util.concurrent.CancellationException
 class CcStartup : ProjectActivity {
     override suspend fun execute(project: Project) {
         CcLanguage.install()
+        if (CcSettings.get().autoUpdateAgents) AgentUpdates.get().settingsChanged()
         CcData.pathsFor(project) // прогрев WSL-корня в фоне: на EDT первое обращение к UNC не делаем
         SessionsService.get(project).ensureStarted()
         LiveStatusService.get().ensureStarted()

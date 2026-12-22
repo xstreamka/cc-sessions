@@ -14,6 +14,7 @@ import dev.xstreamka.ccsessions.core.SessionSummary
 class CcSettings : SimplePersistentStateComponent<CcSettings.S>(S()) {
 
     class S : BaseState() {
+        var autoUpdateAgents by property(false)
         var claudeEnabled by property(true)
         var claudeChat by property(false)
         var claudeAdapter by string("")
