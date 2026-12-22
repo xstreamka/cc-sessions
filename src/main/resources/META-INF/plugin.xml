@@ -14,6 +14,8 @@
     <p><b>Chat in the editor</b></p>
     <p>Right-click a session and choose <b>Open in Chat</b> or <b>Open in Terminal</b>. Chat requires a trusted project and a local ACP adapter. CC Sessions looks for <code>claude-agent-acp</code> or <code>codex-acp</code> in the IDE agent cache and on PATH. You can also set an absolute path in settings. JavaScript adapters need Node.js. For WSL projects, install the adapter inside the distribution.</p>
     <p>Paste images with Ctrl+V, review tool requests and expand command summaries. Available models, Fast mode and usage information depend on the adapter and account. The selected agent processes your prompts and attachments using its configured provider.</p>
+    <p><b>Agent updates</b></p>
+    <p>In Settings → Tools → CC Sessions, check the installed versions of each agent’s terminal CLI and chat adapter. Check for updates on demand or enable daily automatic updates. CC Sessions checks the public npm registry for new versions. CLI updates affect the selected global installation. New chats use the updated adapter. Updates inside WSL are managed separately.</p>
     <p><b>Local data and actions</b></p>
     <ul>
       <li>CC Sessions reads local history from <code>~/.claude/projects</code> and <code>~/.codex/sessions</code> by default. Favorites and tags are stored in <code>~/.claude/cc-sessions/meta.json</code>. Chat preferences are stored locally in the IDE.</li>
@@ -34,12 +36,21 @@
     <p><b>Чат в редакторе</b></p>
     <p>В контекстном меню сессии выберите «Открыть в чате» или «Открыть в терминале». Для чата нужен доверенный проект и локальный ACP-адаптер. Плагин ищет <code>claude-agent-acp</code> или <code>codex-acp</code> в кеше агентов IDE и в PATH. Можно указать полный путь в настройках. Для адаптеров на JavaScript нужен Node.js. Для проекта в WSL установите адаптер внутри дистрибутива.</p>
     <p>Вставляйте картинки через Ctrl+V, проверяйте запросы разрешений и раскрывайте списки команд. Выбор модели, режим Fast и сведения о лимитах зависят от адаптера и аккаунта. Сообщения и вложения обрабатывает выбранный агент через настроенного у него провайдера.</p>
+    <p><b>Обновления агентов</b></p>
+    <p>В Settings → Tools → CC Sessions можно посмотреть версии CLI и адаптера чата для каждого агента. Проверяйте обновления вручную или включите ежедневное автообновление. Плагин сверяет версии с публичным реестром npm. Обновление CLI затрагивает выбранную глобальную установку. Обновлённый адаптер используется в новых чатах. Агенты внутри WSL обновляются отдельно.</p>
     <p>Архив и названия сессий Claude Code совместимы с JetBrains Air. При переименовании открытого чата Claude меняется только псевдоним в CC Sessions. Для Codex эти действия применяются только в CC Sessions. Удаление необратимо и требует подтверждения. Вместе с сессией Codex удаляются её дочерние сессии.</p>
     <p>Для работы в терминале установите CLI нужного агента. Выбрать агентов и язык интерфейса (русский или английский) можно в Settings → Tools → CC Sessions.</p>
     <p>Неофициальный плагин, не связан с Anthropic и OpenAI.</p>
     ]]></description>
 
     <change-notes><![CDATA[
+    <p><b>1.6.0 — Agent updates</b></p>
+    <ul>
+      <li>See the installed versions of Claude Code and Codex in Settings → Tools → CC Sessions. Each agent has separate entries for the terminal CLI and the local chat adapter (ACP).</li>
+      <li>Click <b>Check for updates</b> to see available versions, then update individual installations. Daily automatic updates are optional and off by default.</li>
+      <li>CLI updates apply to the selected global installation. Chat adapter updates take effect in new chats. Externally managed tools and installations inside WSL must be updated separately.</li>
+      <li>Settings are grouped by agent, with Claude Code first and Codex second. The Session sources section now contains only the two agent switches.</li>
+    </ul>
     <p><b>1.5.0 — Editor chat for Claude Code and Codex</b></p>
     <ul>
       <li>Start, resume and fork sessions in a chat tab. Choose Chat or Terminal for each agent in Settings → Tools → CC Sessions, or switch from a session’s context menu. Restored tabs keep their mode. Terminal remains the default.</li>
