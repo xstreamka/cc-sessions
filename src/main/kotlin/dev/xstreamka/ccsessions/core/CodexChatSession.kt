@@ -48,6 +48,7 @@ internal class CodexChatSession(
     @Synchronized fun state() = ChatState(
         conversation.items(), phase, conversation.config, decisions.firstOrNull()?.view, error,
         usage?.state, sessionInUse, imagePromptRejected, showCommands,
+        queue.map { it.view }, steeringSupported, sending?.id, paused && queue.isNotEmpty(), turn,
     )
 
     // Только представление истории. Команды продолжают выполняться, запросов к ACP нет.
@@ -160,6 +161,7 @@ internal class CodexChatSession(
         }
         setup(acp.request("initialize", init), attempt) { hello ->
             check(hello.long("protocolVersion") == 1L) { I18n.msg("chat.protocol") }
+            steeringSupported = hello.obj("_meta")?.obj("steering")?.bool("supported") == true
             val caps = hello.obj("agentCapabilities")
             supportsImages = caps?.obj("promptCapabilities")?.bool("image") == true
             if (caps?.obj("auth") != null || caps?.obj("quota") != null || caps?.obj("_meta")?.has("authStatus") == true) {
@@ -197,70 +199,208 @@ internal class CodexChatSession(
         }
     }
 
-    @Synchronized fun send(text: String, images: List<ChatImage> = emptyList()): Boolean {
-        val acp = client ?: return false
-        if (!canSubmit() || text.isBlank() && images.isEmpty()) return false
-        if (images.isNotEmpty()) {
-            val rejection = when {
-                !supportsImages -> agent.message("chat.image.unsupported")
-                images.sumOf { it.data.length.toLong() } > ChatImage.MAX_BASE64 -> I18n.msg("chat.image.tooLarge")
-                else -> null
-            }
-            if (rejection != null) {
-                error = rejection
-                changed()
-                return false
-            }
+    private class Prompt(val id: Long, val text: String, val images: List<ChatImage>) {
+        val size = text.length * 2L + images.sumOf { it.data.length.toLong() }
+        var view = QueuedPrompt(id, SessionSummary.oneLine(text.take(512), 180), images.size)
+        fun uncertain() { view = view.copy(uncertain = true) }
+        val previews get() = images.map { it.thumbnail }
+    }
+
+    private val queue = mutableListOf<Prompt>()
+    private var paused = false
+    private var steeringSupported = false
+    private var steering: Prompt? = null
+    private var priority: Prompt? = null
+    // Ответ на session/prompt может обогнать подтверждение _session/steering.
+    private var deferredFinish: (() -> Unit)? = null
+    private val sending get() = steering ?: priority
+
+    private fun valid(text: String, images: List<ChatImage>): Boolean {
+        if (text.isBlank() && images.isEmpty()) return false
+        if (images.isEmpty()) return true
+        error = when {
+            !supportsImages -> agent.message("chat.image.unsupported")
+            images.sumOf { it.data.length.toLong() } > ChatImage.MAX_BASE64 -> I18n.msg("chat.image.tooLarge")
+            else -> return true
         }
-        val attempt = generation
-        turn++
-        val params = sessionParams().apply {
-            add("prompt", JsonArray().apply {
-                if (text.isNotBlank()) {
-                    add(JsonObject().apply { addProperty("type", "text"); addProperty("text", text) })
-                }
-                for (image in images) add(JsonObject().apply {
-                    addProperty("type", "image")
-                    addProperty("mimeType", "image/png")
-                    addProperty("data", image.data)
-                })
-            })
-        }
-        phase = ChatPhase.RUNNING
-        error = null
-        imagePromptRejected = false
-        val previews = images.map { it.thumbnail }
-        conversation.userPrompt(text.ifBlank { "" }, previews)
         changed()
-        acp.request("session/prompt", params, 0).whenComplete { result, ex ->
-            current(attempt) {
-                val stopping = phase == ChatPhase.STOPPING
-                val cancelled = stopping || result?.str("stopReason") == "cancelled"
-                if (cancelled) conversation.cancelPendingTools()
-                // При обрыве связи запрос уже мог дойти до адаптера.
-                if (!stopping && !acp.closed && ex != null && previews.isNotEmpty()) {
-                    imagePromptRejected = conversation.rejectImages(previews.first())
-                }
-                // При конфликте записи адаптер завершает свою сессию. Следующий ход требует переподключения.
-                if (ex is AcpSessionInUseException || ex?.cause is AcpSessionInUseException) {
-                    sessionInUse = true
-                    conversation.cancelPendingTools()
-                    fail(reason(ex))
-                    return@current
-                }
-                cancelDecisions()
-                phase = ChatPhase.READY
-                error = when {
-                    cancelled -> null
-                    ex != null -> reason(ex)
-                    result?.str("stopReason") in listOf("max_tokens", "max_turn_requests", "refusal") ->
-                        agent.message("chat.stopped", result.str("stopReason"))
-                    else -> null
-                }
+        return false
+    }
+
+    @Synchronized fun send(text: String, images: List<ChatImage> = emptyList()): Boolean {
+        if (!canSubmit() || !valid(text, images)) return false
+        startTurn(Prompt(++serial, text, images.toList()), queued = false)
+        return true
+    }
+
+    @Synchronized fun enqueue(
+        text: String, images: List<ChatImage> = emptyList(), urgent: Boolean = false, expectedTurn: Long? = null,
+    ): Boolean {
+        if (disposed || client?.closed != false || (phase != ChatPhase.RUNNING && phase != ChatPhase.READY)) return false
+        if (urgent && (!matchesTurn(expectedTurn) || sending != null || decisions.isNotEmpty())) return false
+        if (!valid(text, images)) return false
+        val prompt = Prompt(++serial, text, images.toList())
+        if (queue.size >= 32 || prompt.size + queue.sumOf { it.size } > 48L * 1024 * 1024) {
+            error = I18n.msg("chat.queue.full")
+            changed()
+            return false
+        }
+        queue.add(prompt)
+        when {
+            urgent -> promote(prompt)
+            // Пока EDT показывал кнопку очереди, предыдущий ход уже мог закончиться.
+            phase == ChatPhase.READY && !paused && error == null -> dispatch(prompt)
+            else -> {
+                if (phase == ChatPhase.READY) paused = true
                 changed()
             }
         }
         return true
+    }
+
+    @Synchronized fun removeQueued(id: Long) {
+        if (disposed || sending?.id == id || !queue.removeIf { it.id == id }) return
+        if (queue.isEmpty()) paused = false
+        changed()
+    }
+
+    // Клик на старом снимке панели не должен останавливать уже следующий ход.
+    private fun matchesTurn(expected: Long?) = expected == null || turn == expected
+
+    @Synchronized fun sendQueued(id: Long, expectedTurn: Long? = null) {
+        if (!matchesTurn(expectedTurn) || disposed || client?.closed != false || sending != null || decisions.isNotEmpty()) return
+        val prompt = queue.find { it.id == id } ?: return
+        if (phase != ChatPhase.RUNNING && !canSubmit()) return
+        if (!valid(prompt.text, prompt.images)) return
+        // Только явный выбор из списка возобновляет отложенные сообщения.
+        paused = false
+        promote(prompt)
+    }
+
+    private fun promote(prompt: Prompt) {
+        error = null
+        when {
+            phase == ChatPhase.READY -> dispatch(prompt)
+            steeringSupported -> steer(prompt)
+            else -> {
+                // На старом адаптере пользователь явно выбрал остановку и отправку.
+                priority = prompt
+                cancelTurn()
+            }
+        }
+    }
+
+    private fun dispatch(prompt: Prompt) {
+        if (client?.closed != false || !valid(prompt.text, prompt.images)) {
+            paused = true
+            return
+        }
+        queue.remove(prompt)
+        startTurn(prompt, queued = true)
+    }
+
+    private fun params(prompt: Prompt) = sessionParams().apply {
+        add("prompt", JsonArray().apply {
+            if (prompt.text.isNotBlank()) {
+                add(JsonObject().apply { addProperty("type", "text"); addProperty("text", prompt.text) })
+            }
+            for (image in prompt.images) add(JsonObject().apply {
+                addProperty("type", "image")
+                addProperty("mimeType", "image/png")
+                addProperty("data", image.data)
+            })
+        })
+    }
+
+    private fun steer(prompt: Prompt) {
+        val attempt = generation
+        val request = params(prompt).apply {
+            // Если ход успел закончиться, следующий session/prompt отправляет только наш контроллер.
+            add("_meta", JsonObject().apply {
+                add("steering", JsonObject().apply { addProperty("idleBehavior", "promptRequired") })
+            })
+        }
+        val before = conversation.size
+        steering = prompt
+        changed()
+        checkNotNull(client).request("_session/steering", request).whenComplete { result, ex ->
+            current(attempt) {
+                steering = null
+                when (result?.str("outcome")) {
+                    "injected" -> {
+                        queue.remove(prompt)
+                        conversation.confirmSteering(before, prompt.text.ifBlank { "" }, prompt.previews)
+                    }
+                    "promptRequired" -> if (phase == ChatPhase.RUNNING) priority = prompt
+                    else -> {
+                        paused = true
+                        if (ex == null || ex is java.util.concurrent.TimeoutException || client?.closed != false) {
+                            prompt.uncertain()
+                        }
+                        error = I18n.msg(if (prompt.view.uncertain) "chat.queue.uncertain" else "chat.queue.refused")
+                    }
+                }
+                val finish = deferredFinish
+                deferredFinish = null
+                if (finish != null) finish() else changed()
+            }
+        }
+    }
+
+    private fun startTurn(prompt: Prompt, queued: Boolean) {
+        val acp = checkNotNull(client)
+        val attempt = generation
+        turn++
+        phase = ChatPhase.RUNNING
+        error = null
+        imagePromptRejected = false
+        conversation.userPrompt(prompt.text.ifBlank { "" }, prompt.previews)
+        changed()
+        acp.request("session/prompt", params(prompt), 0).whenComplete { result, ex ->
+            current(attempt) {
+                val finish = { finishTurn(prompt, queued, result?.str("stopReason"), ex) }
+                if (steering != null && !acp.closed) deferredFinish = finish else finish()
+            }
+        }
+    }
+
+    private fun finishTurn(prompt: Prompt, queued: Boolean, stopReason: String?, ex: Throwable?) {
+        val stopping = phase == ChatPhase.STOPPING
+        val cancelled = stopping || stopReason == "cancelled"
+        if (cancelled) conversation.cancelPendingTools()
+        if (queued && ex != null && client?.closed == true) {
+            // До разрыва агент мог принять запрос. Повторять его можно лишь по явному выбору.
+            prompt.uncertain()
+            queue.add(0, prompt)
+        } else if (!stopping && client?.closed == false && ex != null && prompt.images.isNotEmpty() &&
+            conversation.rejectImages(prompt.images.first().thumbnail)) {
+            // Черновик в редакторе принадлежит только прямой отправке.
+            if (queued) queue.add(0, prompt) else imagePromptRejected = true
+        }
+        if (ex is AcpSessionInUseException || ex?.cause is AcpSessionInUseException) {
+            sessionInUse = true
+            conversation.cancelPendingTools()
+            fail(reason(ex))
+            return
+        }
+        cancelDecisions()
+        phase = ChatPhase.READY
+        val next = priority
+        priority = null
+        val ended = ex == null && (stopReason == "end_turn" || stopping && stopReason == "cancelled")
+        error = when {
+            ex != null && (!stopping || next != null) -> reason(ex)
+            stopReason in listOf("max_tokens", "max_turn_requests", "refusal") -> agent.message("chat.stopped", stopReason!!)
+            else -> error.takeIf { paused }
+        }
+        val completed = ended && client?.closed == false && (!stopping || next != null)
+        val candidate = next ?: queue.firstOrNull()
+        when {
+            candidate == null -> paused = false
+            !completed || next == null && candidate.view.uncertain -> paused = true
+            next != null || !paused -> return dispatch(candidate)
+        }
+        changed()
     }
 
     @Synchronized fun configure(id: String, value: String) {
@@ -319,24 +459,33 @@ internal class CodexChatSession(
         changed()
     }
 
-    @Synchronized fun stop() {
+    @Synchronized fun stop(expectedTurn: Long? = null) {
+        if (phase != ChatPhase.RUNNING || !matchesTurn(expectedTurn)) return
+        priority = null
+        paused = queue.isNotEmpty()
+        cancelTurn()
+    }
+
+    private fun cancelTurn() {
         val acp = client ?: return
         if (phase != ChatPhase.RUNNING) return
         val attempt = generation
         val cancelled = turn
         phase = ChatPhase.STOPPING
         cancelDecisions()
-        acp.notify("session/cancel", sessionParams())
         changed()
+        // Завершённый ход ждёт только ответа на уточнение, у которого свой таймаут.
+        if (deferredFinish != null) return
+        acp.notify("session/cancel", sessionParams())
         pool.schedule({
             current(attempt) {
-                if (phase == ChatPhase.STOPPING && turn == cancelled) fail(agent.message("chat.cancelTimeout"))
+                if (phase == ChatPhase.STOPPING && turn == cancelled && deferredFinish == null) fail(agent.message("chat.cancelTimeout"))
             }
         }, 12, TimeUnit.SECONDS)
     }
 
     private fun sessionParams() = JsonObject().apply { addProperty("sessionId", checkNotNull(sessionId)) }
-    private fun canSubmit() = phase == ChatPhase.READY && decisions.isEmpty() && !disposed
+    private fun canSubmit() = phase == ChatPhase.READY && decisions.isEmpty() && !disposed && client?.closed == false
     private fun cancelDecisions() {
         while (decisions.isNotEmpty()) decisions.removeFirst().reply(null)
     }
@@ -360,6 +509,11 @@ internal class CodexChatSession(
 
     private fun disconnect() {
         generation++
+        steering?.uncertain()
+        steering = null
+        priority = null
+        deferredFinish = null
+        paused = queue.isNotEmpty()
         usage?.close()
         usage = null
         cancelDecisions()
@@ -370,6 +524,7 @@ internal class CodexChatSession(
     @Synchronized override fun close() {
         if (disposed) return
         disposed = true
+        queue.clear()
         if (phase == ChatPhase.RUNNING) client?.notify("session/cancel", sessionParams())
         disconnect()
     }

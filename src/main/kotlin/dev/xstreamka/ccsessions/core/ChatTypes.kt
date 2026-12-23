@@ -20,6 +20,10 @@ internal data class ChatConfig(
 )
 internal data class ChatPermission(val id: String, val title: String, val detail: String, val options: List<ChatOption>)
 internal enum class ChatPhase { CONNECTING, READY, RUNNING, STOPPING, CONFIGURING, FAILED }
+
+/** Снимок для панели. Полный текст и вложения ожидающих сообщений остаются в контроллере. */
+internal data class QueuedPrompt(val id: Long, val preview: String, val imageCount: Int, val uncertain: Boolean = false)
+
 internal data class ChatState(
     val items: List<ChatItem> = emptyList(),
     val phase: ChatPhase = ChatPhase.CONNECTING,
@@ -30,6 +34,11 @@ internal data class ChatState(
     val sessionInUse: Boolean = false,
     val imagePromptRejected: Boolean = false,
     val showCommands: Boolean = false,
+    val queue: List<QueuedPrompt> = emptyList(),
+    val steeringSupported: Boolean = false,
+    val sendingId: Long? = null,
+    val queuePaused: Boolean = false,
+    val turnId: Long = 0,
 )
 
 /** Для сессий без хуков отслеживаем ход по ACP. Подтверждение всегда видно сразу. */

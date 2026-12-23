@@ -23,19 +23,483 @@ class CodexChatSessionTest {
         pool.shutdownNow()
     }
 
-    private fun start(existing: String? = null, fork: Boolean = false, images: Boolean = false) {
-        chat = CodexChatSession(pool, { ChatLaunch(fake, "/mock") }, existing, fork) {}
+    private fun start(
+        existing: String? = null,
+        fork: Boolean = false,
+        images: Boolean = false,
+        agent: ChatAgent = ChatAgent.CODEX,
+        steering: Boolean = false,
+    ) {
+        chat = CodexChatSession(pool, { ChatLaunch(fake, "/mock") }, existing, fork, agent = agent) {}
         chat.start()
         val init = fake.read("initialize")
         assertEquals(1L, init.obj("params")!!.long("protocolVersion"))
         assertNotNull(init.obj("params")!!.obj("clientCapabilities")!!.obj("session")!!.obj("notices"))
-        fake.reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":$images},"sessionCapabilities":{"fork":{}}}}""")
+        val meta = if (steering) ""","_meta":{"steering":{"supported":true}}""" else ""
+        fake.reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":$images},"sessionCapabilities":{"fork":{}}}$meta}""")
     }
 
     private fun until(f: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
         while (!f() && System.nanoTime() < deadline) Thread.sleep(5)
         assertTrue("Unexpected state: ${chat.state().phase} ${chat.state().error}", f())
+    }
+
+    private fun startTurn(
+        agent: ChatAgent = ChatAgent.CODEX,
+        steering: Boolean = false,
+        images: Boolean = false,
+    ): JsonObject {
+        start(images = images, agent = agent, steering = steering)
+        fake.reply(fake.read("session/new"), """{"sessionId":"$id"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        assertEquals(steering, chat.state().steeringSupported)
+        assertTrue(chat.send("main"))
+        return fake.readPrompt("main")
+    }
+
+    private fun Agent.readPrompt(text: String, steering: Boolean = false, image: ChatImage? = null): JsonObject {
+        val request = read(if (steering) "_session/steering" else "session/prompt")
+        val params = request.obj("params")!!
+        assertEquals(id, params.str("sessionId"))
+        val blocks = params.arr("prompt")!!
+        assertEquals(if (image == null) 1 else 2, blocks.size())
+        assertEquals("text", blocks[0].asJsonObject.str("type"))
+        assertEquals(text, blocks[0].asJsonObject.str("text"))
+        if (image != null) {
+            val block = blocks[1].asJsonObject
+            assertEquals("image", block.str("type"))
+            assertEquals("image/png", block.str("mimeType"))
+            assertEquals(image.data, block.str("data"))
+        }
+        if (steering) assertEquals("promptRequired", params.obj("_meta")?.obj("steering")?.str("idleBehavior"))
+        return request
+    }
+
+    private fun userTexts() = chat.state().items.filterIsInstance<ChatItem.Message>().filter { it.user }.map { it.text }
+
+    @Test fun urgentDraftDoesNotResumePausedMessages() {
+        val main = startTurn(steering = true)
+        assertTrue(chat.enqueue("waiting"))
+        chat.stop()
+        fake.read("session/cancel")
+        fake.reply(main, """{"stopReason":"cancelled"}""")
+        fake.assertNoRequests()
+        assertTrue(chat.send("separate"))
+        val turn = fake.readPrompt("separate")
+        assertTrue(chat.enqueue("urgent", urgent = true))
+        fake.reply(fake.readPrompt("urgent", steering = true), """{"outcome":"injected"}""")
+        fake.endTurn(turn)
+        fake.assertNoRequests()
+        assertTrue(chat.state().queuePaused)
+        assertEquals("waiting", chat.state().queue.single().preview)
+    }
+
+    @Test fun staleButtonsCannotInterruptTheNextTurn() {
+        val main = startTurn()
+        val previous = chat.state().turnId
+        assertTrue(chat.enqueue("first"))
+        assertTrue(chat.enqueue("second"))
+        fake.endTurn(main)
+        val first = fake.readPrompt("first")
+        chat.stop(previous)
+        chat.sendQueued(chat.state().queue.single().id, previous)
+        assertFalse(chat.enqueue("urgent", urgent = true, expectedTurn = previous))
+        fake.assertNoRequests()
+        fake.endTurn(first)
+        fake.endTurn(fake.readPrompt("second"))
+        fake.assertNoRequests()
+    }
+
+    @Test fun partialEchoSpanningSteeringConfirmationAppearsOnce() {
+        val main = startTurn(steering = true)
+        assertTrue(chat.enqueue("urgent", urgent = true))
+        val steer = fake.readPrompt("urgent", steering = true)
+        fun echo(part: String) = push("session/update", """{"sessionId":"$id","update":{"sessionUpdate":"user_message_chunk","messageId":"m","content":{"type":"text","text":"$part"}}}""")
+        echo("urg")
+        fake.reply(steer, """{"outcome":"injected"}""")
+        echo("ent")
+        fake.endTurn(main)
+        fake.assertNoRequests()
+        assertEquals(listOf("main", "urgent"), userTexts())
+    }
+
+    @Test fun queuedPromptsBecomeVisibleInOrderOnlyAfterEndTurn() {
+        val main = startTurn(steering = true)
+        assertFalse(chat.send("busy"))
+        assertTrue(chat.enqueue("first"))
+        assertTrue(chat.enqueue("second"))
+        val state = chat.state()
+        assertEquals(ChatPhase.RUNNING, state.phase)
+        assertEquals(LiveStatus.WORKING, state.liveOverlay(true))
+        assertFalse(state.queuePaused)
+        assertNull(state.sendingId)
+        assertEquals(listOf("first", "second"), state.queue.map { it.preview })
+        assertEquals(listOf("main"), userTexts())
+        fake.assertNoRequests()
+
+        fake.endTurn(main)
+        val first = fake.readPrompt("first")
+        assertEquals(listOf(state.queue.last()), chat.state().queue)
+        assertEquals(listOf("main", "first"), userTexts())
+        fake.assertNoRequests()
+        fake.endTurn(first)
+        val second = fake.readPrompt("second")
+        assertTrue(chat.state().queue.isEmpty())
+        assertEquals(listOf("main", "first", "second"), userTexts())
+        fake.endTurn(second)
+        fake.assertNoRequests()
+        assertEquals(ChatPhase.READY, chat.state().phase)
+        assertEquals(LiveStatus.IDLE, chat.state().liveOverlay(true))
+    }
+
+    @Test fun queuedImagesAreSnapshottedAndRemovalUsesStableIdsEvenForIdenticalPreviews() {
+        val main = startTurn(images = true)
+        val image = ChatImage("YQ==", ChatThumbnail(null))
+        val draft = mutableListOf(image)
+        assertTrue(chat.enqueue("same", listOf(ChatImage("Yg==", ChatThumbnail(null)))))
+        assertTrue(chat.enqueue("same", draft))
+        draft.clear()
+        val (removed, kept) = chat.state().queue
+        assertNotEquals(removed.id, kept.id)
+        assertEquals(1, kept.imageCount)
+        assertFalse(chat.state().toString().contains(image.data))
+        chat.removeQueued(removed.id)
+        assertTrue(chat.enqueue("later"))
+        val later = chat.state().queue.last()
+        chat.removeQueued(removed.id)
+        chat.sendQueued(removed.id)
+        assertEquals(listOf(kept, later), chat.state().queue)
+        chat.removeQueued(later.id)
+        assertEquals(listOf(kept), chat.state().queue)
+        fake.assertNoRequests()
+
+        fake.endTurn(main)
+        val request = fake.readPrompt("same", image = image)
+        assertEquals(1, (chat.state().items.last() as ChatItem.Message).images.size)
+        fake.endTurn(request)
+        fake.assertNoRequests()
+        assertTrue(chat.state().queue.isEmpty())
+    }
+
+    @Test fun enqueueStillAcceptsTheDraftIfTheTurnJustFinished() {
+        val main = startTurn(steering = true)
+        fake.endTurn(main)
+        until { chat.state().phase == ChatPhase.READY }
+        assertTrue(chat.enqueue("late"))
+        fake.endTurn(fake.readPrompt("late"))
+        fake.assertNoRequests()
+        assertEquals(listOf("main", "late"), userTexts())
+        assertTrue(chat.state().queue.isEmpty())
+    }
+
+    @Test fun stopPausesQueueAcrossOrdinarySendUntilExplicitResumeFromSecondItem() {
+        val main = startTurn()
+        assertTrue(chat.enqueue("first"))
+        assertTrue(chat.enqueue("second"))
+        val queued = chat.state().queue
+        chat.stop()
+        assertEquals(id, fake.read("session/cancel").obj("params")!!.str("sessionId"))
+        assertEquals(ChatPhase.STOPPING, chat.state().phase)
+        chat.sendQueued(queued.first().id)
+        fake.assertNoRequests()
+        fake.reply(main, """{"stopReason":"cancelled"}""")
+        fake.assertNoRequests()
+        assertEquals(ChatPhase.READY, chat.state().phase)
+        assertTrue(chat.state().queuePaused)
+        assertEquals(queued, chat.state().queue)
+
+        assertTrue(chat.send("separate"))
+        fake.endTurn(fake.readPrompt("separate"))
+        fake.assertNoRequests()
+        assertEquals(queued, chat.state().queue)
+        assertTrue(chat.state().queuePaused)
+        chat.sendQueued(queued.last().id)
+        val second = fake.readPrompt("second")
+        assertFalse(chat.state().queuePaused)
+        assertEquals(listOf(queued.first()), chat.state().queue)
+        fake.assertNoRequests()
+        fake.endTurn(second)
+        fake.endTurn(fake.readPrompt("first"))
+        fake.assertNoRequests()
+        assertTrue(chat.state().queue.isEmpty())
+    }
+
+    @Test fun codexInjectsSelectedPromptIntoRunningTurn() = checkInjection(ChatAgent.CODEX)
+
+    @Test fun claudeInjectsSelectedPromptIntoRunningTurn() = checkInjection(ChatAgent.CLAUDE)
+
+    private fun checkInjection(agent: ChatAgent) {
+        val main = startTurn(agent, steering = true, images = true)
+        val image = ChatImage("YQ==", ChatThumbnail(null))
+        assertTrue(chat.enqueue("first"))
+        assertTrue(chat.enqueue("second", listOf(image)))
+        val queued = chat.state().queue
+        fake.assertNoRequests()
+        val selected = queued.last().id
+        chat.sendQueued(selected)
+        val steer = fake.readPrompt("second", steering = true, image = image)
+        assertEquals(selected, chat.state().sendingId)
+        assertEquals(listOf("main"), userTexts())
+        assertFalse(chat.enqueue("busy", urgent = true))
+        chat.removeQueued(selected)
+        chat.sendQueued(queued.first().id)
+        fake.assertNoRequests()
+        assertEquals(selected, chat.state().sendingId)
+        assertTrue(chat.state().queue.any { it.id == selected })
+
+        fake.reply(steer, """{"outcome":"injected"}""")
+        fake.assertNoRequests()
+        assertEquals(ChatPhase.RUNNING, chat.state().phase)
+        assertNull(chat.state().sendingId)
+        assertEquals(listOf(queued.first()), chat.state().queue)
+        assertEquals(listOf("main", "second"), userTexts())
+        fake.endTurn(main)
+        fake.endTurn(fake.readPrompt("first"))
+        fake.assertNoRequests()
+        assertEquals(listOf("main", "second", "first"), userTexts())
+    }
+
+    @Test fun urgentEchoBeforeInjectionConfirmationAppearsOnlyOnce() {
+        val main = startTurn(steering = true)
+        assertTrue(chat.enqueue("urgent", urgent = true))
+        val steer = fake.readPrompt("urgent", steering = true)
+        push("session/update", """{"sessionId":"$id","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"urgent"}}}""")
+        fake.reply(steer, """{"outcome":"injected"}""")
+        fake.assertNoRequests()
+        assertEquals(listOf("main", "urgent"), userTexts())
+        fake.endTurn(main)
+        fake.assertNoRequests()
+        assertEquals(listOf("main", "urgent"), userTexts())
+    }
+
+    @Test fun endTurnBeforeSteeringReplyWaitsForPromptRequiredAndSendsExactlyOnce() {
+        val main = startTurn(steering = true)
+        assertTrue(chat.enqueue("later"))
+        assertTrue(chat.enqueue("urgent", urgent = true))
+        val steer = fake.readPrompt("urgent", steering = true)
+        val sending = checkNotNull(chat.state().sendingId)
+        fake.endTurn(main)
+        fake.assertNoRequests()
+        assertEquals(sending, chat.state().sendingId)
+        assertFalse(chat.send("competing"))
+
+        fake.reply(steer, """{"outcome":"promptRequired"}""")
+        val priority = fake.readPrompt("urgent")
+        assertNull(chat.state().sendingId)
+        assertEquals(listOf("later"), chat.state().queue.map { it.preview })
+        fake.assertNoRequests()
+        fake.endTurn(priority)
+        fake.endTurn(fake.readPrompt("later"))
+        fake.assertNoRequests()
+        assertEquals(listOf("main", "urgent", "later"), userTexts())
+    }
+
+    @Test fun lateInjectionConfirmationDrainsOnlyTheRemainingQueue() {
+        val main = startTurn(steering = true)
+        assertTrue(chat.enqueue("later"))
+        assertTrue(chat.enqueue("urgent", urgent = true))
+        val steer = fake.readPrompt("urgent", steering = true)
+        fake.endTurn(main)
+        fake.assertNoRequests()
+        assertNotNull(chat.state().sendingId)
+        assertEquals(listOf("main"), userTexts())
+
+        fake.reply(steer, """{"outcome":"injected"}""")
+        val later = fake.readPrompt("later")
+        assertNull(chat.state().sendingId)
+        assertTrue(chat.state().queue.isEmpty())
+        assertEquals(listOf("main", "urgent", "later"), userTexts())
+        fake.endTurn(later)
+        fake.assertNoRequests()
+    }
+
+    @Test fun promptRequiredBeforeEndTurnCannotStartAConcurrentPrompt() {
+        val main = startTurn(steering = true)
+        assertTrue(chat.enqueue("urgent", urgent = true))
+        val steer = fake.readPrompt("urgent", steering = true)
+        fake.reply(steer, """{"outcome":"promptRequired"}""")
+        fake.assertNoRequests()
+        fake.endTurn(main)
+        fake.endTurn(fake.readPrompt("urgent"))
+        fake.assertNoRequests()
+        assertEquals(listOf("main", "urgent"), userTexts())
+    }
+
+    @Test fun forceWithoutSteeringWaitsForCancelledTurnThenPrioritizesSelectedItem() {
+        val main = startTurn()
+        assertTrue(chat.enqueue("first"))
+        assertTrue(chat.enqueue("second"))
+        val queued = chat.state().queue
+        fake.assertNoRequests()
+        chat.sendQueued(queued.last().id)
+        assertEquals(id, fake.read("session/cancel").obj("params")!!.str("sessionId"))
+        chat.sendQueued(queued.first().id)
+        fake.assertNoRequests()
+        assertEquals(listOf("main"), userTexts())
+        fake.reply(main, """{"stopReason":"cancelled"}""")
+        val priority = fake.readPrompt("second")
+        assertEquals(listOf(queued.first()), chat.state().queue)
+        fake.assertNoRequests()
+        fake.endTurn(priority)
+        fake.endTurn(fake.readPrompt("first"))
+        fake.assertNoRequests()
+        assertEquals(listOf("main", "second", "first"), userTexts())
+    }
+
+    @Test fun failedInterruptionDoesNotDispatchThePriorityPrompt() {
+        val main = startTurn()
+        assertTrue(chat.enqueue("urgent", urgent = true))
+        fake.read("session/cancel")
+        fake.assertNoRequests()
+        fake.reject(main)
+        fake.assertNoRequests()
+        assertEquals(ChatPhase.READY, chat.state().phase)
+        assertNotNull(chat.state().error)
+        assertNull(chat.state().sendingId)
+        assertTrue(chat.state().queuePaused)
+        assertEquals("urgent", chat.state().queue.single().preview)
+        assertEquals(listOf("main"), userTexts())
+    }
+
+    @Test fun malformedSteeringReplyRequiresExplicitSelectionOfTheUncertainPrompt() {
+        val main = startTurn(steering = true)
+        assertTrue(chat.enqueue("urgent", urgent = true))
+        val urgent = chat.state().queue.single()
+        assertTrue(chat.enqueue("other"))
+        val other = chat.state().queue.single { it.id != urgent.id }
+        fake.reply(fake.readPrompt("urgent", steering = true), "{}")
+        fake.endTurn(main)
+        fake.assertNoRequests()
+        assertTrue(chat.state().queuePaused)
+        assertTrue(chat.state().queue.single { it.id == urgent.id }.uncertain)
+
+        chat.sendQueued(other.id)
+        val request = fake.readPrompt("other")
+        fake.assertNoRequests()
+        fake.endTurn(request)
+        fake.assertNoRequests()
+        assertTrue(chat.state().queuePaused)
+        assertEquals(listOf(urgent.copy(uncertain = true)), chat.state().queue)
+
+        chat.sendQueued(urgent.id)
+        fake.endTurn(fake.readPrompt("urgent"))
+        fake.assertNoRequests()
+        assertTrue(chat.state().queue.isEmpty())
+    }
+
+    @Test fun steeringErrorDoesNotCancelOrReplayEvenAfterEndTurn() {
+        val main = startTurn(steering = true)
+        assertTrue(chat.enqueue("later"))
+        val later = chat.state().queue.single()
+        assertTrue(chat.enqueue("urgent", urgent = true))
+        fake.reject(fake.readPrompt("urgent", steering = true))
+        fake.assertNoRequests()
+        assertNull(chat.state().sendingId)
+        assertEquals(ChatPhase.RUNNING, chat.state().phase)
+        fake.endTurn(main)
+        fake.assertNoRequests()
+        assertTrue(chat.state().queuePaused)
+        assertTrue(later in chat.state().queue)
+        assertNotNull(chat.state().error)
+    }
+
+    @Test fun failedQueuedPromptAndNonEndTurnBothPauseTheRemainder() {
+        val main = startTurn()
+        assertTrue(chat.enqueue("fails"))
+        assertTrue(chat.enqueue("limited"))
+        assertTrue(chat.enqueue("later"))
+        val queued = chat.state().queue
+        fake.endTurn(main)
+        fake.reject(fake.readPrompt("fails"))
+        fake.assertNoRequests()
+        assertNotNull(chat.state().error)
+        assertTrue(chat.state().queuePaused)
+        assertTrue(queued.last() in chat.state().queue)
+
+        chat.sendQueued(queued[1].id)
+        fake.reply(fake.readPrompt("limited"), """{"stopReason":"max_tokens"}""")
+        fake.assertNoRequests()
+        assertTrue(chat.state().queuePaused)
+        assertTrue(queued.last() in chat.state().queue)
+    }
+
+    @Test fun disconnectDuringQueuedPromptRequeuesItAsUncertainAndPauses() {
+        val main = startTurn()
+        assertTrue(chat.enqueue("in flight"))
+        assertTrue(chat.enqueue("later"))
+        val (sent, later) = chat.state().queue
+        fake.endTurn(main)
+        fake.readPrompt("in flight")
+        assertEquals(listOf(later), chat.state().queue)
+        fake.assertNoRequests()
+        fake.destroy()
+        until { chat.state().phase == ChatPhase.FAILED }
+        assertTrue(chat.state().queuePaused)
+        assertEquals(listOf(sent.copy(uncertain = true), later), chat.state().queue)
+    }
+
+    @Test fun disconnectKeepsQueuePausedThroughReconnectUntilExplicitResume() {
+        val next = Agent()
+        val agents = ArrayDeque(listOf(fake, next))
+        chat = CodexChatSession(pool, { ChatLaunch(agents.removeFirst(), "/mock") }, id, false) {}
+        fun connect(adapter: Agent, blockedId: Long? = null) {
+            chat.start()
+            adapter.reply(adapter.read("initialize"), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""")
+            val load = adapter.read("session/load")
+            if (blockedId != null) chat.sendQueued(blockedId)
+            adapter.assertNoRequests()
+            adapter.reply(load, "{}")
+            until { chat.state().phase == ChatPhase.READY }
+        }
+        try {
+            connect(fake)
+            assertTrue(chat.send("main"))
+            fake.readPrompt("main")
+            assertTrue(chat.enqueue("later"))
+            val later = chat.state().queue.single()
+            fake.assertNoRequests()
+            fake.destroy()
+            until { chat.state().phase == ChatPhase.FAILED }
+            chat.sendQueued(later.id)
+            assertTrue(chat.state().queuePaused)
+            assertEquals(listOf(later), chat.state().queue)
+            connect(next, later.id)
+            next.assertNoRequests()
+            assertTrue(chat.state().queuePaused)
+            assertEquals(listOf(later), chat.state().queue)
+            chat.sendQueued(later.id)
+            next.endTurn(next.readPrompt("later"))
+            next.assertNoRequests()
+            assertTrue(chat.state().queue.isEmpty())
+        } finally {
+            next.destroy()
+        }
+    }
+
+    @Test fun permissionAllowsQueueingButBlocksForceAndRequiresExplicitDecision() {
+        val main = startTurn(steering = true)
+        fake.write("""{"jsonrpc":"2.0","id":97,"method":"session/request_permission","params":{"sessionId":"$id","toolCall":{"title":"edit","toolCallId":"a"},"options":[{"optionId":"yes","kind":"allow_once","name":"Allow"}]}}""")
+        until { chat.state().permission != null }
+        val permission = chat.state().permission!!
+        assertTrue(chat.enqueue("later"))
+        val later = chat.state().queue.single()
+        chat.sendQueued(later.id)
+        assertFalse(chat.enqueue("urgent", urgent = true))
+        fake.assertNoRequests()
+        assertEquals(permission, chat.state().permission)
+        assertEquals(LiveStatus.WAITING_PERMISSION, chat.state().liveOverlay(true))
+        assertEquals(listOf(later), chat.state().queue)
+        assertNull(chat.state().sendingId)
+
+        chat.answer(permission.id, null)
+        val answer = fake.read(null)
+        assertEquals(97L, answer.long("id"))
+        assertEquals("cancelled", answer.obj("result")!!.obj("outcome")!!.str("outcome"))
+        fake.assertNoRequests()
+        fake.endTurn(main)
+        fake.endTurn(fake.readPrompt("later"))
+        fake.assertNoRequests()
     }
 
     @Test fun chatProvidesStatusWhenClaudeHooksAreNotInstalled() {
@@ -734,6 +1198,17 @@ class CodexChatSessionTest {
             assertEquals(method, obj.str("method"))
             return obj
         }
+        // ACP обрабатывает сообщения по порядку и пишет в один поток. До ответа на
+        // контрольный запрос не должно быть ни команд, ни ответов на разрешения.
+        fun assertNoRequests() {
+            write("""{"jsonrpc":"2.0","id":-1,"method":"test/barrier","params":{}}""")
+            val reply = read(null)
+            assertEquals(-1L, reply.long("id"))
+            assertEquals(-32601L, reply.obj("error")?.long("code"))
+        }
+        fun endTurn(request: JsonObject) = reply(request, """{"stopReason":"end_turn"}""")
+        fun reject(request: JsonObject) =
+            write("""{"jsonrpc":"2.0","id":${request.get("id")},"error":{"code":-32603,"message":"failed"}}""")
         fun write(s: String) { events.write((s+"\n").toByteArray()); events.flush() }
         fun reply(request: JsonObject, result: String) = write("""{"jsonrpc":"2.0","id":${request.get("id")},"result":$result}""")
     }

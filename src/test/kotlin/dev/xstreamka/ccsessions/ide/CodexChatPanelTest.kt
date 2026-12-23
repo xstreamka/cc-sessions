@@ -14,6 +14,7 @@ import dev.xstreamka.ccsessions.core.ChatPhase
 import dev.xstreamka.ccsessions.core.ChatSelector
 import dev.xstreamka.ccsessions.core.ChatState
 import dev.xstreamka.ccsessions.core.I18n
+import dev.xstreamka.ccsessions.core.QueuedPrompt
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -40,6 +41,95 @@ class CodexChatPanelTest {
 
     private fun all(c: Component): List<Component> = listOf(c) +
         if (c is Container) c.components.flatMap(::all) else emptyList()
+
+    @Test fun releasingAnOldPressCannotInterruptANewTurn() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val panel = CodexChatPanel(
+            { _, _ -> false }, { fail("Unexpected stop") }, { _, _ -> }, { _, _ -> }, {}, {},
+            onEnqueue = { _, _, _ -> fail("Unexpected interrupt"); false },
+            onSendQueued = { fail("Unexpected queue dispatch") },
+        )
+        try {
+            val state = ChatState(phase = ChatPhase.RUNNING, queue = listOf(QueuedPrompt(1L, "waiting", 0)), turnId = 4L)
+            panel.render(state)
+            val input = panel.preferredFocus as JTextArea
+            input.text = "urgent"
+            val buttons = all(panel).filterIsInstance<JButton>().filter {
+                it.text == CcBundle.message("chat.queue.stopAndSend") || it.text == CcBundle.message("chat.panel.stop")
+            }
+            assertEquals(3, buttons.size)
+            buttons.forEach { it.model.isArmed = true; it.model.isPressed = true }
+            panel.render(state.copy(turnId = 5L))
+            buttons.forEach { it.model.isPressed = false }
+            assertEquals("urgent", input.text)
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
+
+    @Test fun queuedInputAndUrgentActionsRespectDraftAndPermissionState() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val prompts = mutableListOf<Pair<String, Boolean>>()
+        val sent = mutableListOf<Long>()
+        val removed = mutableListOf<Long>()
+        var accepted = false
+        val panel = CodexChatPanel(
+            { _, _ -> fail("Should use queue"); false }, {}, { _, _ -> }, { _, _ -> }, {}, {},
+            onEnqueue = { text, _, urgent -> prompts.add(text to urgent); accepted },
+            onSendQueued = { sent.add(it) }, onRemoveQueued = { removed.add(it) },
+        )
+        try {
+            val input = panel.preferredFocus as JTextArea
+            val queue = all(panel).filterIsInstance<ChatQueuePanel>().single()
+            fun buttons() = all(panel).filterIsInstance<JButton>()
+            fun button(key: String) = buttons().first { it.text == CcBundle.message(key) && it.isVisible }
+            fun enter() = input.actionMap.get("send").actionPerformed(ActionEvent(input, 1, "send"))
+            val active = ChatState(phase = ChatPhase.RUNNING, steeringSupported = true)
+            panel.render(active)
+            assertFalse(queue.isVisible)
+            input.text = "draft"
+            enter()
+            assertEquals("draft", input.text)
+            accepted = true
+            enter()
+            assertEquals("", input.text)
+            input.text = "urgent"
+            button("chat.queue.now").doClick(0)
+            assertEquals("", input.text)
+            assertEquals(listOf("draft" to false, "draft" to false, "urgent" to true), prompts)
+            val queued = active.copy(queue = listOf(QueuedPrompt(41, "<html>demo", 1), QueuedPrompt(42, "later", 0)))
+            panel.render(queued)
+            assertTrue(queue.isVisible)
+            val remove = buttons().filter { it.toolTipText == CcBundle.message("chat.queue.remove") }
+            assertEquals(2, remove.size)
+            remove.last().doClick(0)
+            assertEquals(listOf(42L), removed)
+            button("chat.queue.sendNow").doClick(0)
+            assertEquals(listOf(41L), sent)
+            panel.render(queued.copy(sendingId = 41L))
+            assertFalse(button("chat.queue.sending").isEnabled)
+            assertFalse(remove.first().isEnabled)
+            panel.render(queued.copy(permission = ChatPermission("1", "Edit", "Allow?", emptyList())))
+            input.text = "later"
+            assertTrue(button("chat.queue.add").isEnabled)
+            assertFalse(button("chat.queue.now").isEnabled)
+            assertFalse(button("chat.queue.sendNow").isEnabled)
+            enter()
+            assertEquals("later" to false, prompts.last())
+            panel.render(active.copy(steeringSupported = false))
+            assertFalse(queue.isVisible)
+            input.text = "interrupt"
+            button("chat.queue.stopAndSend").doClick(0)
+            assertEquals("interrupt" to true, prompts.last())
+            panel.render(queued.copy(phase = ChatPhase.READY, queuePaused = true))
+            button("chat.queue.sendNow").doClick(0)
+            assertEquals(listOf(41L, 41L), sent)
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
 
     @Test fun claudePanelLabelsAndNormalizedFastToggle() = SwingUtilities.invokeAndWait {
         val locale = I18n.localeProvider

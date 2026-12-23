@@ -50,11 +50,36 @@ internal class AcpConversation(private val agent: ChatAgent = ChatAgent.CODEX) {
         return history.toList()
     }
 
-    fun userPrompt(text: String, images: List<ChatThumbnail> = emptyList()) {
+    val size get() = history.size
+
+    fun confirmSteering(from: Int, text: String, images: List<ChatThumbnail>) {
+        // Начало эха может опередить подтверждение, а конец и картинки прийти позже.
+        for (index in from until history.size) {
+            val item = history[index] as? ChatItem.Message ?: continue
+            if (!item.user || item.images.size > images.size) continue
+            val prefix = item.text + suffixes[index]?.toString().orEmpty()
+            if (!text.startsWith(prefix)) continue
+            suffixes.remove(index)
+            history[index] = item.copy(text = text)
+            for (image in images.drop(item.images.size)) addImage(index, image)
+            anonymousRole = null
+            val early = Echo(text, images, index).apply {
+                id = messages.entries.firstOrNull { it.value == index }?.key?.second
+                confirmed = true
+                matched = prefix.length
+                received = item.images.size
+            }
+            echo = early.takeUnless { it.complete }
+            return
+        }
+        userPrompt(text, images, newTurn = false)
+    }
+
+    fun userPrompt(text: String, images: List<ChatThumbnail> = emptyList(), newTurn: Boolean = true) {
         endEcho()
         anonymousRole = null
         history.add(ChatItem.Message(true, text))
-        turnStart = history.size
+        if (newTurn) turnStart = history.size
         for (image in images.take(MAX_IMAGES)) addImage(history.lastIndex, image)
         delayedImages = null
         echo = Echo(text, images)
@@ -133,12 +158,12 @@ internal class AcpConversation(private val agent: ChatAgent = ChatAgent.CODEX) {
     }
 
     // ACP может вернуть только часть вложений или прислать их раньше текста.
-    private inner class Echo(val text: String, sent: List<ChatThumbnail>) {
-        val index = history.lastIndex
+    private inner class Echo(val text: String, sent: List<ChatThumbnail>, val index: Int = history.lastIndex) {
         val count = sent.size
         private val expected = sent.take(MAX_IMAGES)
         private var available = remainingOriginalBytes()
         var id: String? = null
+        var confirmed = false
         var matched = 0
         var received = 0
         val images = mutableListOf<ChatThumbnail>()
@@ -175,8 +200,8 @@ internal class AcpConversation(private val agent: ChatAgent = ChatAgent.CODEX) {
     private fun endEcho(textMismatch: Boolean = false) {
         val pending = echo ?: return
         echo = null
-        if (pending.matched in 1 until pending.text.length ||
-            (textMismatch && pending.matched == 0 && pending.images.isNotEmpty())) {
+        if (!pending.confirmed && (pending.matched in 1 until pending.text.length ||
+            (textMismatch && pending.matched == 0 && pending.images.isNotEmpty()))) {
             // При расхождении возвращаем совпавший префикс другой реплики.
             appendMessage(true, pending.id, pending.text.take(pending.matched))
             for (image in pending.images) appendMessage(true, pending.id, "", image)

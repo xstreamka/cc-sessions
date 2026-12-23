@@ -63,6 +63,9 @@ internal class CodexChatPanel(
     private val onTranscript: () -> Unit = {},
     onCommands: (Boolean) -> Unit = {},
     agent: ChatAgent = ChatAgent.CODEX,
+    private val onEnqueue: (String, List<ChatImage>, Boolean) -> Boolean = { _, _, _ -> false },
+    private val onSendQueued: (Long) -> Unit = {},
+    private val onRemoveQueued: (Long) -> Unit = {},
 ) : JPanel(BorderLayout()), Disposable {
     private val history = CodexChatHistory(onCommands, agent)
     private val accountBar = CodexUsageBar(onRefreshUsage).apply { isVisible = false }
@@ -82,6 +85,11 @@ internal class CodexChatPanel(
         toolTipText = CcBundle.message(if (agent == ChatAgent.CLAUDE) "chat.panel.fast.hint.claude" else "chat.panel.fast.hint")
     }
     private val send = JButton(CcBundle.message("chat.panel.send"))
+    private val force = JButton().apply { isDefaultCapable = false }
+    private val queue = ChatQueuePanel(
+        onSend = { id -> if (canSendQueued && state.queue.any { it.id == id }) onSendQueued(id) },
+        onRemove = { id -> if (!disposed && state.sendingId != id && state.queue.any { it.id == id }) onRemoveQueued(id) },
+    )
     private val stop = JButton(CcBundle.message("chat.panel.stop")).apply { isVisible = false }
     private val restore = JButton(CcBundle.message("chat.image.restore"))
     private val details = JBTextArea(4, 0).styled().apply { isEditable = false }
@@ -109,6 +117,7 @@ internal class CodexChatPanel(
     }
 
     private var state = ChatState()
+    val shownTurn: Long get() = state.turnId
     private var shownUsage: CodexUsage? = null
     private var pending = false
     private var restoreDraft: (() -> Unit)? = null
@@ -116,12 +125,38 @@ internal class CodexChatPanel(
     private var ignorePressUntil = 0L
     private var disposed = false
     private val ready get() = state.phase == ChatPhase.READY && state.permission == null && !pending && !disposed
+    private val running get() = state.phase == ChatPhase.RUNNING
+    private val canQueue get() = running && !pending && !disposed
+    private val canSendQueued get() = (ready || canQueue && state.permission == null) && state.sendingId == null
 
     init {
         Disposer.register(this, history)
         add(accountBar, BorderLayout.NORTH)
         add(history, BorderLayout.CENTER)
-        val toolbar = JPanel(BorderLayout(JBUI.scale(4), 0)).apply {
+        val buttons = JPanel(FlowLayout(FlowLayout.RIGHT, 0, JBUI.scale(3))).apply {
+            isOpaque = false
+            add(send)
+            add(force)
+            add(stop)
+        }
+        val toolbar = object : JPanel(BorderLayout(JBUI.scale(4), 0)) {
+            private val singleLine = buttons.layout as FlowLayout
+            private val wrapped = WrapLayout(FlowLayout.RIGHT, 0, JBUI.scale(3))
+
+            override fun doLayout() {
+                // На узкой вкладке переносим действия под настройки, сохраняя выравнивание справа.
+                val borderLayout = layout as BorderLayout
+                val below = running && width < singleLine.preferredLayoutSize(buttons).width + JBUI.scale(210)
+                val position = if (below) BorderLayout.SOUTH else BorderLayout.EAST
+                if (borderLayout.getConstraints(buttons) != position) {
+                    borderLayout.removeLayoutComponent(buttons)
+                    borderLayout.addLayoutComponent(buttons, position)
+                    buttons.layout = if (below) wrapped else singleLine
+                    revalidate()
+                }
+                super.doLayout()
+            }
+        }.apply {
             isOpaque = false
             add(wrappingRow().apply {
                 isOpaque = false
@@ -131,11 +166,7 @@ internal class CodexChatPanel(
                 add(fast)
                 add(status)
             }, BorderLayout.CENTER)
-            add(JPanel(FlowLayout(FlowLayout.RIGHT, 0, JBUI.scale(3))).apply {
-                isOpaque = false
-                add(send)
-                add(stop)
-            }, BorderLayout.EAST)
+            add(buttons, BorderLayout.EAST)
         }
         val composer = object : JPanel(VerticalLayout(4)) {
             override fun paintComponent(g: Graphics) {
@@ -165,6 +196,7 @@ internal class CodexChatPanel(
         add(JPanel(VerticalLayout(5)).apply {
             border = JBUI.Borders.empty(4, 12, 10, 12)
             add(notice)
+            add(queue)
             add(composer)
         }, BorderLayout.SOUTH)
 
@@ -184,8 +216,7 @@ internal class CodexChatPanel(
             override fun textChanged(e: DocumentEvent) {
                 val rows = input.lineCount.coerceIn(2, 6)
                 if (input.rows != rows) input.rows = rows
-                send.isEnabled = canSend
-                restore.isEnabled = canRestore
+                updateDraftControls()
             }
         })
         restore.addActionListener {
@@ -204,6 +235,7 @@ internal class CodexChatPanel(
             request { onConfigure(speed.id, next) }
         }
         send.addActionListener { submit() }
+        force.addActionListener { submit(urgent = true) }
         stop.addActionListener { request(onStop) }
         updateControls()
     }
@@ -227,8 +259,14 @@ internal class CodexChatPanel(
         val controls = state.copy(items = emptyList(), usage = null)
         // Контроллер может объединить быстрый запрос и ответ в один READY или FAILED.
         // При остановке, напротив, очередной фрагмент RUNNING не должен разблокировать кнопку.
-        val stopping = pending && old.phase == ChatPhase.RUNNING && state.phase == ChatPhase.RUNNING
+        val stopping = pending && old.turnId == state.turnId && old.phase == ChatPhase.RUNNING && state.phase == ChatPhase.RUNNING
         if (controls == old && (!pending || stopping)) return
+        // Между нажатием и отпусканием мыши очередь могла начать новый ход.
+        if (old.turnId != controls.turnId) {
+            stop.model.isArmed = false
+            force.model.isArmed = false
+            queue.disarm()
+        }
         this.state = controls
         pending = stopping
         if (old.permission?.id != state.permission?.id) answered = false
@@ -255,12 +293,19 @@ internal class CodexChatPanel(
         })
         status.foreground = if (state.phase == ChatPhase.FAILED) JBUI.CurrentTheme.Label.errorForeground()
             else JBColor(0x575F6C, 0xB4BAC5)
-        stop.isVisible = state.phase == ChatPhase.RUNNING || state.phase == ChatPhase.STOPPING
-        send.isVisible = !stop.isVisible
+        stop.isVisible = running || state.phase == ChatPhase.STOPPING
+        send.isVisible = state.phase != ChatPhase.STOPPING
+        send.text = CcBundle.message(if (running) "chat.queue.add" else "chat.panel.send")
+        send.toolTipText = CcBundle.message(if (running) "chat.queue.keys" else "chat.panel.keys")
+        input.toolTipText = send.toolTipText
+        force.text = CcBundle.message(if (state.steeringSupported) "chat.queue.now" else "chat.queue.stopAndSend")
+        force.toolTipText = CcBundle.message(if (state.steeringSupported) "chat.queue.now.hint" else "chat.queue.stopAndSend.hint")
+        queue.render(controls)
         updateControls()
     }
 
-    private val canSend get() = ready && attachments.complete && (attachments.hasImages || input.text.isNotBlank())
+    private val hasDraft get() = attachments.hasImages || input.text.isNotBlank()
+    private val canSend get() = (ready || canQueue) && attachments.complete && hasDraft
 
     private val canRestore get() = restoreDraft != null && input.text.isEmpty() && !attachments.hasImages
 
@@ -270,9 +315,16 @@ internal class CodexChatPanel(
         restore?.invoke()
     }
 
-    private fun updateControls() {
+    private fun updateDraftControls() {
         restore.isEnabled = canRestore
         send.isEnabled = canSend
+        force.isVisible = running && hasDraft
+        force.isEnabled = force.isVisible && canSendQueued && attachments.complete
+    }
+
+    private fun updateControls() {
+        updateDraftControls()
+        queue.setSendingEnabled(canSendQueued)
         model.isEnabled = ready
         effort.isEnabled = ready
         fast.isEnabled = ready && fast.isVisible
@@ -291,9 +343,19 @@ internal class CodexChatPanel(
         action()
     }
 
-    private fun submit() {
+    private fun submit(urgent: Boolean = false) {
+        if (!canSend || urgent && (!running || !canSendQueued)) return
         val text = input.text
-        if (!canSend) return
+        if (running) {
+            // enqueue синхронно обновляет панель. Даже при RUNNING это не запрос остановки.
+            if (onEnqueue(text, attachments.images, urgent)) {
+                // Черновик исходного запроса с картинками всё ещё может понадобиться при отказе.
+                if (attachments.hasImages) attachments.takeDraft(text)
+                if (input.text == text) input.text = ""
+            }
+            input.requestFocusInWindow()
+            return
+        }
         request {
             if (onSend(text, attachments.images)) {
                 if (attachments.hasImages) {

@@ -298,7 +298,7 @@ private class CodexChatEditor(private val file: CodexChatFile) : UserDataHolderB
     private val chat = file.session
     private val panel: CodexChatPanel = CodexChatPanel(
         onSend = { text, images -> chat.send(text, images).also { sync() } },
-        onStop = { chat.stop(); sync() },
+        onStop = { chat.stop(shownTurn()); sync() },
         onConfigure = { key, value -> chat.configure(key, value); sync() },
         onAnswer = { id, choice -> chat.answer(id, choice); sync() },
         onRetry = { chat.start(); sync() },
@@ -307,7 +307,11 @@ private class CodexChatEditor(private val file: CodexChatFile) : UserDataHolderB
         onTranscript = file::openTranscript,
         onCommands = chat::setCommandsVisible,
         agent = file.agent,
+        onEnqueue = { text, images, urgent -> chat.enqueue(text, images, urgent, shownTurn()).also { sync() } },
+        onSendQueued = { id -> chat.sendQueued(id, shownTurn()); sync() },
+        onRemoveQueued = { id -> chat.removeQueued(id); sync() },
     )
+    private fun shownTurn(): Long = panel.shownTurn
     private fun sync() = panel.render(chat.state())
     init {
         Disposer.register(this, panel)
