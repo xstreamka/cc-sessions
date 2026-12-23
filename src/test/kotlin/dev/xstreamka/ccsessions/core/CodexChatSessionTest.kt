@@ -34,7 +34,11 @@ class CodexChatSessionTest {
         chat.start()
         val init = fake.read("initialize")
         assertEquals(1L, init.obj("params")!!.long("protocolVersion"))
-        assertNotNull(init.obj("params")!!.obj("clientCapabilities")!!.obj("session")!!.obj("notices"))
+        val capabilities = init.obj("params")!!.obj("clientCapabilities")!!
+        assertNotNull(capabilities.obj("session")!!.obj("notices"))
+        val elicitation = checkNotNull(capabilities.obj("elicitation"))
+        assertEquals(JsonObject(), elicitation.obj("form"))
+        assertFalse(elicitation.has("url"))
         val meta = if (steering) ""","_meta":{"steering":{"supported":true}}""" else ""
         fake.reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":$images},"sessionCapabilities":{"fork":{}}}$meta}""")
     }
@@ -475,6 +479,220 @@ class CodexChatSessionTest {
         } finally {
             next.destroy()
         }
+    }
+
+    private fun askCodex(request: String, session: String = id) = fake.write(
+        """{"jsonrpc":"2.0","id":"$request","method":"elicitation/create","params":{
+            "sessionId":"$session","mode":"form","message":"Choose a target",
+            "_meta":{"codex":{"delivery":"async"}},
+            "requestedSchema":{"type":"object","required":["question_0"],"properties":{
+                "question_0":{"type":"string","title":"Target","_meta":{"codex":{"isOther":true}},
+                    "oneOf":[{"const":"local","title":"Local"},{"const":"None of the above","title":"None of the above"}]},
+                "question_0_note":{"type":"string","title":"Additional answer or note",
+                    "_meta":{"codex":{"role":"user_note","questionId":"question_0"}}}
+            }}}}""".replace("\n", ""),
+    )
+
+    private fun askClaude(request: Int) = fake.write(
+        """{"jsonrpc":"2.0","id":$request,"method":"elicitation/create","params":{
+            "sessionId":"$id","mode":"form","message":"Which checks?",
+            "requestedSchema":{"type":"object","properties":{
+                "question_0":{"type":"array","title":"Checks","items":{"anyOf":[
+                    {"const":"lint","title":"Lint"},{"const":"test","title":"Tests"}]}},
+                "question_0_custom":{"type":"string","title":"Other"}
+            }}}}""".replace("\n", ""),
+    )
+
+    private fun assertQuestionReply(request: Any, action: String, content: String? = null) {
+        val reply = fake.read(null)
+        assertEquals(compactGson.toJsonTree(request), reply.get("id"))
+        val result = checkNotNull(reply.obj("result"))
+        assertEquals(action, result.str("action"))
+        assertEquals(content?.let { checkNotNull(parseObject(it)) }, result.get("content"))
+    }
+
+    @Test fun asyncCodexQuestionAcceptsOneAnswerAfterEndTurn() {
+        val main = startTurn()
+        askCodex("target")
+        fake.assertNoRequests()
+        val question = checkNotNull(chat.state().question)
+        assertTrue(question.async)
+        assertEquals("question_0", question.fields.single { it.key == "question_0_note" }.noteFor)
+        push("session/update", """{"sessionId":"$id","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Continuing"}}}""")
+        fake.endTurn(main)
+        fake.assertNoRequests()
+        assertEquals(ChatPhase.READY, chat.state().phase)
+        assertEquals("Continuing", (chat.state().items.last() as ChatItem.Message).text)
+        assertEquals(question.id, chat.state().question?.id)
+
+        assertFalse(chat.answerQuestion(question.id, mapOf("question_0" to listOf("None of the above"))))
+        fake.assertNoRequests()
+        val note = mapOf("question_0_note" to listOf("Remote"))
+        assertTrue(chat.answerQuestion(question.id, note))
+        assertQuestionReply("target", "accept", """{"question_0":"None of the above","question_0_note":"Remote"}""")
+        assertNull(chat.state().question)
+        assertFalse(chat.answerQuestion(question.id, note))
+        fake.assertNoRequests()
+        assertEquals(ChatPhase.READY, chat.state().phase)
+    }
+
+    @Test fun unsupportedUrlModeIsNotAFormOrPermission() {
+        val main = startTurn()
+        fake.write("""{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{"sessionId":"$id","mode":"url","url":"https://example.org"}}""")
+        val response = fake.read(null)
+        assertEquals(9L, response.long("id"))
+        assertEquals(-32602L, response.obj("error")?.long("code"))
+        assertNull(chat.state().question)
+        assertNull(chat.state().permission)
+        fake.endTurn(main)
+        fake.assertNoRequests()
+    }
+
+    @Test fun answeringAnAsyncQuestionDoesNotHideImageRejection() {
+        start(images = true)
+        fake.reply(fake.read("session/new"), """{"sessionId":"$id"}""")
+        until { chat.state().phase == ChatPhase.READY }
+        val image = ChatImage("YQ==", ChatThumbnail(null))
+        assertTrue(chat.send("caption", listOf(image)))
+        val request = fake.readPrompt("caption", image = image)
+        askCodex("target")
+        fake.assertNoRequests()
+        assertTrue(chat.answerQuestion(chat.state().question!!.id, mapOf("question_0" to listOf("local"))))
+        assertQuestionReply("target", "accept", """{"question_0":"local"}""")
+        fake.reject(request)
+        fake.assertNoRequests()
+        assertTrue(chat.state().imagePromptRejected)
+        assertEquals(listOf("Local"), userTexts())
+    }
+
+    @Test fun steeringDoesNotOverwriteAnAnswerWithMatchingPrefix() {
+        val main = startTurn(steering = true)
+        askCodex("target")
+        fake.assertNoRequests()
+        assertTrue(chat.enqueue("Local build", urgent = true))
+        val steer = fake.readPrompt("Local build", steering = true)
+        assertTrue(chat.answerQuestion(chat.state().question!!.id, mapOf("question_0" to listOf("local"))))
+        assertQuestionReply("target", "accept", """{"question_0":"local"}""")
+        fake.reply(steer, """{"outcome":"injected"}""")
+        fake.endTurn(main)
+        fake.assertNoRequests()
+        assertEquals(listOf("main", "Local", "Local build"), userTexts())
+    }
+
+    @Test fun blockingClaudeQuestionReturnsMultipleChoicesAndCustomText() {
+        val main = startTurn(ChatAgent.CLAUDE)
+        askClaude(81)
+        fake.assertNoRequests()
+        val question = checkNotNull(chat.state().question)
+        assertFalse(question.async)
+        assertTrue(question.fields.single { it.key == "question_0" }.multiple)
+        assertEquals("question_0", question.fields.single { it.key == "question_0_custom" }.noteFor)
+        assertTrue(chat.enqueue("later"))
+        assertFalse(chat.enqueue("urgent", urgent = true))
+        val answers = mapOf("question_0" to listOf("lint", "test"), "question_0_custom" to listOf("Build"))
+        assertFalse(chat.answerQuestion(question.id + 1, answers))
+        assertFalse(chat.answerQuestion(question.id, mapOf("question_0" to listOf("unknown"))))
+        fake.assertNoRequests()
+
+        assertTrue(chat.answerQuestion(question.id, answers))
+        assertQuestionReply(81, "accept", """{"question_0":["lint","test"],"question_0_custom":"Build"}""")
+        assertNull(chat.state().question)
+        fake.assertNoRequests()
+        fake.endTurn(main)
+        fake.endTurn(fake.readPrompt("later"))
+        fake.assertNoRequests()
+    }
+
+    @Test fun asyncQuestionForAnotherSessionIsCancelled() {
+        val main = startTurn()
+        askCodex("foreign", session = id.dropLast(1) + "6")
+        assertQuestionReply("foreign", "cancel")
+        assertNull(chat.state().question)
+        fake.endTurn(main)
+        fake.assertNoRequests()
+    }
+
+    @Test fun blockingQuestionWithoutAnActiveTurnIsCancelled() {
+        fake.endTurn(startTurn(ChatAgent.CLAUDE))
+        fake.assertNoRequests()
+        assertEquals(ChatPhase.READY, chat.state().phase)
+        askClaude(82)
+        assertQuestionReply(82, "cancel")
+        assertNull(chat.state().question)
+        fake.assertNoRequests()
+    }
+
+    @Test fun asyncCodexQuestionArrivingWhileReadyWaitsForExplicitSkip() {
+        fake.endTurn(startTurn())
+        fake.assertNoRequests()
+        assertEquals(ChatPhase.READY, chat.state().phase)
+        askCodex("late")
+        fake.assertNoRequests()
+        val question = checkNotNull(chat.state().question)
+        assertTrue(question.async)
+        assertTrue(chat.answerQuestion(question.id, null))
+        assertQuestionReply("late", "decline")
+        assertNull(chat.state().question)
+        assertFalse(chat.answerQuestion(question.id, null))
+        fake.assertNoRequests()
+        assertEquals(ChatPhase.READY, chat.state().phase)
+    }
+
+    @Test fun permissionPreservesAsyncQuestionButBlocksSubmissionUntilAnswered() {
+        val main = startTurn()
+        askCodex("target")
+        fake.assertNoRequests()
+        val question = checkNotNull(chat.state().question)
+        fake.write(
+            """{"jsonrpc":"2.0","id":97,"method":"session/request_permission","params":{"sessionId":"$id",
+                "toolCall":{"title":"edit","toolCallId":"a"},
+                "options":[{"optionId":"yes","kind":"allow_once","name":"Allow"}]}}""".replace("\n", ""),
+        )
+        fake.assertNoRequests()
+        val permission = checkNotNull(chat.state().permission)
+        assertEquals(question, chat.state().question)
+        val answers = mapOf("question_0" to listOf("local"))
+        assertFalse(chat.answerQuestion(question.id, answers))
+        assertFalse(chat.answerQuestion(question.id, null))
+        fake.assertNoRequests()
+
+        chat.answer(permission.id, "yes")
+        assertEquals(97L, fake.read(null).long("id"))
+        assertEquals(question.id, chat.state().question?.id)
+        assertTrue(chat.answerQuestion(question.id, answers))
+        assertQuestionReply("target", "accept", """{"question_0":"local"}""")
+        assertNull(chat.state().question)
+        fake.endTurn(main)
+        fake.assertNoRequests()
+    }
+
+    @Test fun withdrawalCancelsOnlyTheMatchingQuestion() {
+        val main = startTurn()
+        askCodex("target")
+        push("$/cancel_request", """{"requestId":"other"}""")
+        fake.assertNoRequests()
+        val question = checkNotNull(chat.state().question)
+        push("$/cancel_request", """{"requestId":"target"}""")
+        assertQuestionReply("target", "cancel")
+        assertNull(chat.state().question)
+        assertFalse(chat.answerQuestion(question.id, null))
+        fake.endTurn(main)
+        fake.assertNoRequests()
+    }
+
+    @Test fun stopCancelsPendingQuestionAndRejectsLateAnswers() {
+        val main = startTurn()
+        askCodex("target")
+        fake.assertNoRequests()
+        val question = checkNotNull(chat.state().question)
+        chat.stop()
+        assertQuestionReply("target", "cancel")
+        fake.read("session/cancel")
+        fake.reply(main, """{"stopReason":"cancelled"}""")
+        fake.assertNoRequests()
+        assertNull(chat.state().question)
+        assertFalse(chat.answerQuestion(question.id, mapOf("question_0" to listOf("local"))))
+        fake.assertNoRequests()
     }
 
     @Test fun permissionAllowsQueueingButBlocksForceAndRequiresExplicitDecision() {

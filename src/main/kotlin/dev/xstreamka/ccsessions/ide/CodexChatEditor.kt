@@ -310,6 +310,7 @@ private class CodexChatEditor(private val file: CodexChatFile) : UserDataHolderB
         onEnqueue = { text, images, urgent -> chat.enqueue(text, images, urgent, shownTurn()).also { sync() } },
         onSendQueued = { id -> chat.sendQueued(id, shownTurn()); sync() },
         onRemoveQueued = { id -> chat.removeQueued(id); sync() },
+        onQuestion = { id, answers -> chat.answerQuestion(id, answers).also { sync() } },
     )
     private fun shownTurn(): Long = panel.shownTurn
     private fun sync() = panel.render(chat.state())

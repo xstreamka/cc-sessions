@@ -66,12 +66,16 @@ internal class CodexChatPanel(
     private val onEnqueue: (String, List<ChatImage>, Boolean) -> Boolean = { _, _, _ -> false },
     private val onSendQueued: (Long) -> Unit = {},
     private val onRemoveQueued: (Long) -> Unit = {},
+    private val onQuestion: (Long, Map<String, List<String>>?) -> Boolean = { _, _ -> false },
 ) : JPanel(BorderLayout()), Disposable {
     private val history = CodexChatHistory(onCommands, agent)
+    private val conversation = JPanel(BorderLayout()).apply { add(history, BorderLayout.CENTER) }
+    private var question: ChatQuestionPanel? = null
+    private val pausedQuestions = mutableMapOf<Long, ChatQuestionPanel>()
     private val accountBar = CodexUsageBar(onRefreshUsage).apply { isVisible = false }
     private val input = ChatInput().styled().apply {
         rows = 2
-        font = JBFont.label()
+        font = JBFont.label().biggerOn(CHAT_FONT_DELTA.toFloat())
         border = JBUI.Borders.empty(5, 6)
     }
     private val attachments = ChatAttachments(input, ::updateControls)
@@ -124,15 +128,16 @@ internal class CodexChatPanel(
     private var answered = false
     private var ignorePressUntil = 0L
     private var disposed = false
-    private val ready get() = state.phase == ChatPhase.READY && state.permission == null && !pending && !disposed
+    private val blockingQuestion get() = state.question?.async == false
+    private val ready get() = state.phase == ChatPhase.READY && state.permission == null && !blockingQuestion && !pending && !disposed
     private val running get() = state.phase == ChatPhase.RUNNING
     private val canQueue get() = running && !pending && !disposed
-    private val canSendQueued get() = (ready || canQueue && state.permission == null) && state.sendingId == null
+    private val canSendQueued get() = (ready || canQueue && state.permission == null && !blockingQuestion) && state.sendingId == null
 
     init {
         Disposer.register(this, history)
         add(accountBar, BorderLayout.NORTH)
-        add(history, BorderLayout.CENTER)
+        add(conversation, BorderLayout.CENTER)
         val buttons = JPanel(FlowLayout(FlowLayout.RIGHT, 0, JBUI.scale(3))).apply {
             isOpaque = false
             add(send)
@@ -272,6 +277,26 @@ internal class CodexChatPanel(
         if (old.permission?.id != state.permission?.id) answered = false
         if (old.permission != state.permission || old.error != state.error ||
             old.phase != state.phase || state.phase == ChatPhase.FAILED) showNotice()
+        // Фоновый запрос могут отозвать, пока поверх него открыт блокирующий вопрос.
+        pausedQuestions.keys.retainAll(state.pendingQuestionIds)
+        if (question?.id != state.question?.id) {
+            question?.let {
+                it.setAnswerEnabled(false)
+                conversation.remove(it)
+                if (old.question?.async == true && blockingQuestion && it.id in state.pendingQuestionIds) {
+                    pausedQuestions[it.id] = it
+                }
+            }
+            question = state.question?.let { form ->
+                pausedQuestions.remove(form.id) ?: ChatQuestionPanel(form, ::AnswerButton) { answers ->
+                    guardNextPress()
+                    onQuestion(form.id, answers)
+                }
+            }?.also { conversation.add(it, BorderLayout.SOUTH) }
+            conversation.revalidate()
+            conversation.repaint()
+        }
+        question?.isVisible = state.permission == null && state.phase != ChatPhase.FAILED
         model.sync(state.config.model)
         effort.sync(state.config.effort)
         fast.isVisible = state.config.speed != null
@@ -280,6 +305,7 @@ internal class CodexChatPanel(
             state.phase == ChatPhase.FAILED -> CcBundle.message("chat.panel.failed")
             state.phase == ChatPhase.STOPPING -> CcBundle.message("chat.panel.stopping")
             state.permission != null -> CcBundle.message("chat.panel.permission")
+            blockingQuestion -> CcBundle.message("chat.panel.question")
             state.phase == ChatPhase.RUNNING -> CcBundle.message("chat.panel.running")
             state.phase == ChatPhase.CONNECTING -> CcBundle.message("chat.panel.connecting")
             state.phase == ChatPhase.CONFIGURING -> CcBundle.message("chat.panel.configuring")
@@ -287,7 +313,7 @@ internal class CodexChatPanel(
         }
         status.icon = DotIcon(when {
             state.phase == ChatPhase.FAILED -> CcIcons.ERROR
-            state.permission != null -> CcIcons.WAITING
+            state.permission != null || blockingQuestion -> CcIcons.WAITING
             state.phase == ChatPhase.READY -> CcIcons.READY
             else -> CcIcons.WORKING
         })
@@ -325,6 +351,7 @@ internal class CodexChatPanel(
     private fun updateControls() {
         updateDraftControls()
         queue.setSendingEnabled(canSendQueued)
+        question?.let { it.setAnswerEnabled(it.isVisible && !disposed && !pending && state.phase != ChatPhase.STOPPING) }
         model.isEnabled = ready
         effort.isEnabled = ready
         fast.isEnabled = ready && fast.isVisible
@@ -426,11 +453,15 @@ internal class CodexChatPanel(
         addActionListener {
             if (disposed || answered || pending || permission != state.permission) return@addActionListener
             answered = true
-            // Синхронный ответ может сразу подставить новую кнопку под тем же указателем.
-            ignorePressUntil = System.currentTimeMillis() + (toolkit.getDesktopProperty("awt.multiClickInterval") as? Int ?: 500)
+            guardNextPress()
             updateControls()
             onAnswer(permission.id, value)
         }
+    }
+
+    // Синхронный ответ может сразу подставить новую кнопку под тем же указателем.
+    private fun guardNextPress() {
+        ignorePressUntil = System.currentTimeMillis() + (toolkit.getDesktopProperty("awt.multiClickInterval") as? Int ?: 500)
     }
 
     private inner class AnswerButton(label: String) : JButton() {
@@ -455,7 +486,7 @@ internal class CodexChatPanel(
         override fun getMinimumSize(): Dimension = preferredSize
 
         override fun getPreferredSize(): Dimension = super.getPreferredSize().apply {
-            val available = actions.width - JBUI.scale(8)
+            val available = (parent?.width ?: 0) - JBUI.scale(8)
             if ((available <= 0 || width <= available) && caption.lineCount == 1) return@apply
             if (available > 0) width = minOf(width, available)
             caption.font = font
@@ -546,6 +577,12 @@ internal class CodexChatPanel(
 
     override fun dispose() {
         disposed = true
+        question?.let {
+            it.setAnswerEnabled(false)
+            conversation.remove(it)
+        }
+        question = null
+        pausedQuestions.clear()
         restoreDraft = null
         attachments.dispose()
     }

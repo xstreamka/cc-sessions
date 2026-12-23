@@ -17,6 +17,12 @@ import kotlin.concurrent.thread
 internal class AcpSessionInUseException(agent: ChatAgent = ChatAgent.CODEX) :
     IOException(agent.message("chat.acp.sessionInUse"))
 
+internal sealed interface FormReply {
+    data class Accept(val content: JsonObject) : FormReply
+    data object Decline : FormReply
+    data object Cancel : FormReply
+}
+
 /** Один процесс ACP. Обновления и ответы обрабатываются в порядке поступления из stdout. */
 internal class AcpClient(
     private val process: Process,
@@ -25,6 +31,8 @@ internal class AcpClient(
     private val onExit: (String) -> Unit,
     private val onUsage: (String, JsonObject) -> Unit = { _, _ -> },
     private val agent: ChatAgent = ChatAgent.CODEX,
+    private val onQuestion: (String, JsonObject, (FormReply) -> Unit) -> Unit = { _, _, reply -> reply(FormReply.Cancel) },
+    private val onWithdraw: (String) -> Unit = {},
 ) : AutoCloseable {
     private val lock = Any()
     @Volatile var closed = false
@@ -165,10 +173,12 @@ internal class AcpClient(
             id == null -> {
                 if (params == null) return
                 when (method) {
+                    "$/cancel_request" -> params.get("requestId")?.let { onWithdraw(it.toString()) }
                     "session/update" -> onUpdate(params.string("sessionId") ?: return, params.obj("update") ?: return)
                     "auth/status_update", "_auth/status_update", "quota/status_update" -> onUsage(method, params)
                 }
             }
+            method == "elicitation/create" -> question(id, params)
             method == "session/request_permission" -> permission(id, params)
             else -> enqueue(envelope().apply {
                 add("id", id)
@@ -206,6 +216,39 @@ internal class AcpClient(
             }
             future.completeExceptionally(IOException(reason))
         }
+    }
+
+    /** Ответ на форму адресуется исходному RPC, отдельно от очереди промптов и разрешений. */
+    private fun question(id: JsonElement, params: JsonObject?) {
+        val answered = AtomicBoolean()
+        fun reply(response: FormReply) {
+            if (!answered.compareAndSet(false, true) || closed) return
+            enqueue(envelope().apply {
+                add("id", id)
+                add("result", JsonObject().apply {
+                    when (response) {
+                        is FormReply.Accept -> {
+                            addProperty("action", "accept")
+                            add("content", response.content)
+                        }
+                        FormReply.Decline -> addProperty("action", "decline")
+                        FormReply.Cancel -> addProperty("action", "cancel")
+                    }
+                })
+            })
+        }
+        if (params?.string("mode") != "form" || !id.isJsonPrimitive || id.asJsonPrimitive.isBoolean) {
+            enqueue(envelope().apply {
+                add("id", id)
+                add("error", JsonObject().apply {
+                    addProperty("code", -32602)
+                    addProperty("message", "Invalid elicitation parameters")
+                })
+            })
+            return
+        }
+        // JSON-представление различает строку "1" и число 1, даже при одновременных запросах.
+        onQuestion(id.toString(), params, ::reply)
     }
 
     private fun permission(id: JsonElement, params: JsonObject?) {

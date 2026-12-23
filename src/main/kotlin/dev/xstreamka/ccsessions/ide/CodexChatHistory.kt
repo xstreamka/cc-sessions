@@ -38,6 +38,9 @@ import javax.swing.Timer
 import javax.swing.text.DefaultCaret
 import javax.swing.text.PlainDocument
 
+// Текст переписки и ввода крупнее подписей IDE. Значение задано до масштабирования интерфейса.
+internal const val CHAT_FONT_DELTA = 2
+
 /** Состояние очереди и компоненты принадлежат EDT. Разметку готовит один фоновый поток за раз. */
 internal class CodexChatHistory(
     private val onCommands: (Boolean) -> Unit,
@@ -68,7 +71,7 @@ internal class CodexChatHistory(
             lineWrap = true
             wrapStyleWord = true
             margin = JBUI.insets(12)
-            font = Font(EditorColorsManager.getInstance().globalScheme.editorFontName, Font.PLAIN, JBFont.label().size)
+            font = Font(EditorColorsManager.getInstance().globalScheme.editorFontName, Font.PLAIN, JBFont.label().biggerOn(CHAT_FONT_DELTA.toFloat()).size)
             (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
         }
     }
@@ -276,7 +279,7 @@ internal class CodexChatHistory(
         val scale = JBUIScale.scale(1f).takeIf { it > 0 } ?: 1f
         val size = (label.size2D / scale).toInt().coerceIn(10, 24)
         val mono = EditorColorsManager.getInstance().globalScheme.editorFontName
-        return "${!JBColor.isBright()}, $size, ${jsonString(label.family)}, ${jsonString(mono)}"
+        return "${!JBColor.isBright()}, $size, ${jsonString(label.family)}, ${jsonString(mono)}, ${size + CHAT_FONT_DELTA}"
     }
 
     private fun showText(document: PlainDocument) {

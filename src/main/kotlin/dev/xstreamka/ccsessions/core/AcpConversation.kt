@@ -56,7 +56,7 @@ internal class AcpConversation(private val agent: ChatAgent = ChatAgent.CODEX) {
         // Начало эха может опередить подтверждение, а конец и картинки прийти позже.
         for (index in from until history.size) {
             val item = history[index] as? ChatItem.Message ?: continue
-            if (!item.user || item.images.size > images.size) continue
+            if (!item.user || item.questionReply || item.images.size > images.size) continue
             val prefix = item.text + suffixes[index]?.toString().orEmpty()
             if (!text.startsWith(prefix)) continue
             suffixes.remove(index)
@@ -75,6 +75,12 @@ internal class AcpConversation(private val agent: ChatAgent = ChatAgent.CODEX) {
         userPrompt(text, images, newTurn = false)
     }
 
+    /** Ответ на форму не начинает ход и не заменяет ожидаемое эхо обычного сообщения. */
+    fun questionReply(text: String) {
+        anonymousRole = null
+        history.add(ChatItem.Message(true, text, questionReply = true))
+    }
+
     fun userPrompt(text: String, images: List<ChatThumbnail> = emptyList(), newTurn: Boolean = true) {
         endEcho()
         anonymousRole = null
@@ -88,7 +94,7 @@ internal class AcpConversation(private val agent: ChatAgent = ChatAgent.CODEX) {
     /** Адаптер отклонил запрос ещё до ответа. Не оставляем в истории неотправленные картинки. */
     fun rejectImages(first: ChatThumbnail): Boolean {
         // Служебное уведомление ещё не означает, что адаптер принял запрос.
-        val index = history.indexOfLast { it !is ChatItem.Notice }
+        val index = history.indexOfLast { it !is ChatItem.Notice && (it !is ChatItem.Message || !it.questionReply) }
         val message = history.getOrNull(index) as? ChatItem.Message ?: return false
         if (!message.user || message.images.firstOrNull() !== first) return false
         // Эти же объекты возвращаются в черновик. Исключаем их из очереди без сброса.

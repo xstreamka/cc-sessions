@@ -11,9 +11,12 @@ import dev.xstreamka.ccsessions.core.ChatItem
 import dev.xstreamka.ccsessions.core.ChatOption
 import dev.xstreamka.ccsessions.core.ChatPermission
 import dev.xstreamka.ccsessions.core.ChatPhase
+import dev.xstreamka.ccsessions.core.ChatQuestion
 import dev.xstreamka.ccsessions.core.ChatSelector
 import dev.xstreamka.ccsessions.core.ChatState
 import dev.xstreamka.ccsessions.core.I18n
+import dev.xstreamka.ccsessions.core.QuestionChoice
+import dev.xstreamka.ccsessions.core.QuestionField
 import dev.xstreamka.ccsessions.core.QueuedPrompt
 import org.junit.Assert.*
 import org.junit.Rule
@@ -32,6 +35,7 @@ import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JLabel
+import javax.swing.JRadioButton
 import javax.swing.JTextArea
 import javax.swing.SwingUtilities
 import javax.swing.TransferHandler
@@ -41,6 +45,232 @@ class CodexChatPanelTest {
 
     private fun all(c: Component): List<Component> = listOf(c) +
         if (c is Container) c.components.flatMap(::all) else emptyList()
+
+    private fun button(root: Component, key: String) = all(root).filterIsInstance<JButton>().single {
+        it.text == CcBundle.message(key) && it.isVisible
+    }
+
+    @Test fun blockingQuestionKeepsTheDraftAndAnswersAcrossPermissionAndStreaming() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val replies = mutableListOf<Pair<Long, Map<String, List<String>>?>>()
+        val queued = mutableListOf<String>()
+        val permissions = mutableListOf<String?>()
+        val panel = CodexChatPanel(
+            { _, _ -> false }, {}, { _, _ -> }, { _, choice -> permissions.add(choice) }, {}, {},
+            onEnqueue = { text, _, urgent -> assertFalse(urgent); queued.add(text) },
+            onQuestion = { id, answers -> replies.add(id to answers) },
+        )
+        try {
+            val draft = panel.preferredFocus as JTextArea
+            draft.text = "next message"
+            val title = "<html><b>Which one?</b>"
+            val long = "<html>" + "Long option ".repeat(20)
+            val pick = QuestionField("question_0", title, options = listOf(
+                QuestionChoice("a", "Alpha"), QuestionChoice("b", long, "<html>Details"),
+                QuestionChoice("c", "Gamma"), QuestionChoice("d", "Delta"),
+                QuestionChoice("None of the above", "None of the above"),
+            ), required = true)
+            val note = QuestionField("question_0_note", "Note", noteFor = pick.key, codexNote = true)
+            val state = ChatState(phase = ChatPhase.RUNNING, question = ChatQuestion(31, title, listOf(pick, note)),
+                queue = listOf(QueuedPrompt(1, "queued", 0)), steeringSupported = true)
+            panel.render(state)
+            val card = all(panel).filterIsInstance<ChatQuestionPanel>().single()
+            val submit = button(card, "chat.question.submit")
+            val skip = button(card, "chat.question.skip")
+            val text = all(card).filterIsInstance<JTextArea>()
+            val custom = text.single { it.isEditable }
+            val radios = all(card).filterIsInstance<JRadioButton>()
+            assertEquals(1, text.count { it.text == title })
+            assertTrue(text.single { it.text == long }.lineWrap)
+            assertTrue(text.any { it.text == "<html>Details" })
+            assertFalse(text.any { it.text == "None of the above" })
+            assertEquals(5, radios.size)
+            assertTrue(radios.none { it.isSelected })
+            assertFalse(submit.isEnabled)
+            assertFalse(submit.isDefaultCapable)
+            assertFalse(skip.isDefaultCapable)
+            assertTrue(all(panel).filterIsInstance<JLabel>().any { it.text == CcBundle.message("chat.panel.question") })
+            assertTrue(button(panel, "chat.queue.add").isEnabled)
+            assertFalse(button(panel, "chat.queue.now").isEnabled)
+            assertFalse(button(panel, "chat.queue.sendNow").isEnabled)
+            radios[0].doClick(0)
+            radios[1].doClick(0)
+            assertFalse(radios[0].isSelected)
+            custom.text = "more context"
+            panel.render(state.copy(items = listOf(ChatItem.Message(false, "partial"))))
+            val permission = ChatPermission("p", "Edit?", "", listOf(ChatOption("yes", "Allow once")))
+            panel.render(state.copy(permission = permission))
+            assertFalse(card.isVisible)
+            skip.doClick(0)
+            submit.doClick(0)
+            all(panel).filterIsInstance<JButton>().single { it.text == "Allow once" }.doClick(0)
+            assertEquals(listOf("yes"), permissions)
+            panel.render(state)
+            assertTrue(card.isVisible)
+            assertTrue(radios[1].isSelected)
+            assertEquals("more context", custom.text)
+            assertTrue(replies.isEmpty())
+            submit.doClick(0)
+            panel.render(state.copy(queue = emptyList()))
+            submit.doClick(0)
+            skip.doClick(0)
+            assertEquals(listOf(31L to mapOf(pick.key to listOf("b"), note.key to listOf("more context"))), replies)
+            assertSame(draft, panel.preferredFocus)
+            assertEquals("next message", draft.text)
+            button(panel, "chat.queue.add").doClick(0)
+            assertEquals(listOf("next message"), queued)
+            panel.render(state.copy(question = null))
+            assertTrue(all(panel).none { it is ChatQuestionPanel })
+            assertTrue(button(panel, "chat.queue.sendNow").isEnabled)
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
+
+    @Test fun ownAnswerNeedsTextAndCanBeRetriedWithoutSendingTheSentinel() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val replies = mutableListOf<Map<String, List<String>>?>()
+        val panel = CodexChatPanel({ _, _ -> false }, {}, { _, _ -> }, { _, _ -> }, {}, {},
+            onQuestion = { _, answers -> replies.add(answers); replies.size > 1 })
+        try {
+            val pick = QuestionField("question_0", "Choose", required = true, options = listOf(
+                QuestionChoice("one", "One"), QuestionChoice("None of the above", "None of the above"),
+            ))
+            val note = QuestionField("question_0_note", "Note", noteFor = pick.key, codexNote = true)
+            val state = ChatState(phase = ChatPhase.RUNNING, question = ChatQuestion(32, "Choose", listOf(pick, note)))
+            panel.render(state)
+            val card = all(panel).filterIsInstance<ChatQuestionPanel>().single()
+            val submit = button(card, "chat.question.submit")
+            val input = all(card).filterIsInstance<JTextArea>().single { it.isEditable }
+            val radios = all(card).filterIsInstance<JRadioButton>()
+            radios.first().doClick(0)
+            assertTrue(submit.isEnabled)
+            radios.last().doClick(0)
+            input.text = "   "
+            assertFalse(submit.isEnabled)
+            input.text = "my answer"
+            assertTrue(submit.isEnabled)
+            submit.doClick(0)
+            assertTrue(submit.isEnabled)
+            assertEquals("my answer", input.text)
+            panel.render(state.copy(phase = ChatPhase.FAILED, error = "offline"))
+            assertFalse(card.isVisible)
+            submit.doClick(0)
+            assertEquals(1, replies.size)
+            panel.render(state)
+            submit.doClick(0)
+            assertEquals(List(2) { mapOf(note.key to listOf("my answer")) }, replies)
+            assertFalse(submit.isEnabled)
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
+
+    @Test fun blockingQuestionPreservesOnlyPendingBackgroundDrafts() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val pick = QuestionField("question_0", "Pick", multiple = true, required = true, itemCount = 2..2,
+            options = listOf(QuestionChoice("a", "A"), QuestionChoice("b", "B"), QuestionChoice("c", "C")))
+        val note = QuestionField("question_0_custom", "Note", noteFor = pick.key, length = 2..5)
+        val background = ChatQuestion(35, "Pick", listOf(pick, note), async = true)
+        val blocking = ChatQuestion(36, "Explain", listOf(QuestionField("why", "Explain")))
+        val active = ChatState(phase = ChatPhase.RUNNING, question = background, pendingQuestionIds = setOf(background.id))
+        val interrupted = active.copy(question = blocking, pendingQuestionIds = setOf(background.id, blocking.id))
+        lateinit var panel: CodexChatPanel
+        panel = CodexChatPanel({ _, _ -> false }, {}, { _, _ -> }, { _, _ -> }, {}, {},
+            onQuestion = { id, answers ->
+                assertEquals(blocking.id, id)
+                assertNull(answers)
+                panel.render(active)
+                true
+            })
+        try {
+            fun card() = all(panel).filterIsInstance<ChatQuestionPanel>().single()
+            panel.render(active)
+            val original = card()
+            val text = all(original).filterIsInstance<JTextArea>()
+            assertTrue(text.any { it.text == CcBundle.message("chat.question.itemCount", "2") })
+            assertTrue(text.any { it.text == CcBundle.message("chat.question.length", "2–5") })
+            val input = text.single { it.isEditable }
+            val checks = all(original).filterIsInstance<JCheckBox>()
+            val submit = button(original, "chat.question.submit")
+            checks[0].doClick(0)
+            input.text = "draft"
+            assertFalse(submit.isEnabled)
+            checks[2].doClick(0)
+            assertTrue(submit.isEnabled)
+
+            panel.render(interrupted)
+            assertEquals(blocking.id, card().id)
+            assertFalse(submit.isEnabled)
+            button(card(), "chat.question.skip").doClick(0)
+            assertSame(original, card())
+            assertEquals("draft", input.text)
+            assertEquals(listOf(true, false, true), checks.map { it.isSelected })
+            assertTrue(submit.isEnabled)
+
+            panel.render(interrupted)
+            panel.render(interrupted.copy(pendingQuestionIds = setOf(blocking.id)))
+            panel.render(active)
+            assertNotSame(original, card())
+            assertFalse(button(card(), "chat.question.submit").isEnabled)
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
+
+    @Test fun asyncQuestionSupportsMultipleChoicesAndExplicitSkipOnReplacement() = SwingUtilities.invokeAndWait {
+        val locale = I18n.localeProvider
+        val replies = mutableListOf<Pair<Long, Map<String, List<String>>?>>()
+        val next = ChatQuestion(34, "Explain", listOf(QuestionField("why", "Explain", required = true)), async = true)
+        val active = ChatState(phase = ChatPhase.RUNNING, steeringSupported = true)
+        lateinit var panel: CodexChatPanel
+        panel = CodexChatPanel({ _, _ -> false }, {}, { _, _ -> }, { _, _ -> }, {}, {},
+            onQuestion = { id, answers ->
+                replies.add(id to answers)
+                panel.render(active.copy(question = if (id == 33L) next else null))
+                true
+            })
+        try {
+            val many = QuestionField("question_0", "Pick", multiple = true, options = listOf(
+                QuestionChoice("a", "First"), QuestionChoice("None of the above", "None of the above"), QuestionChoice("c", "Third"),
+            ))
+            val note = QuestionField("question_0_custom", "Custom", noteFor = many.key)
+            val form = ChatQuestion(33, "Options", listOf(note, many), async = true)
+            panel.render(active.copy(question = form))
+            (panel.preferredFocus as JTextArea).text = "draft"
+            assertTrue(button(panel, "chat.queue.now").isEnabled)
+            assertTrue(all(panel).filterIsInstance<JLabel>().any { it.text == CcBundle.message("chat.panel.running") })
+            fun card() = all(panel).filterIsInstance<ChatQuestionPanel>().single()
+            val checks = all(card()).filterIsInstance<JCheckBox>()
+            val oldSkip = button(card(), "chat.question.skip")
+            val submit = button(card(), "chat.question.submit")
+            assertFalse(submit.isEnabled)
+            assertEquals(3, checks.size)
+            assertTrue(checks.none { it.isSelected })
+            checks[0].doClick(0)
+            checks[2].doClick(0)
+            all(card()).filterIsInstance<JTextArea>().single { it.isEditable }.text = "extra"
+            submit.doClick(0)
+            oldSkip.doClick(0)
+            assertEquals(listOf(33L to mapOf(many.key to listOf("a", "c"), note.key to listOf("extra"))), replies)
+            assertEquals(34L, card().id)
+            val fresh = all(card()).filterIsInstance<JTextArea>().single { it.isEditable }
+            assertEquals("", fresh.text)
+            assertFalse(button(card(), "chat.question.submit").isEnabled)
+            fresh.text = "two\nlines"
+            assertTrue(button(card(), "chat.question.submit").isEnabled)
+            button(card(), "chat.question.skip").doClick(0)
+            assertEquals(34L to null, replies.last())
+            assertEquals(2, replies.size)
+            assertTrue(all(panel).none { it is ChatQuestionPanel })
+        } finally {
+            Disposer.dispose(panel)
+            I18n.localeProvider = locale
+        }
+    }
 
     @Test fun releasingAnOldPressCannotInterruptANewTurn() = SwingUtilities.invokeAndWait {
         val locale = I18n.localeProvider

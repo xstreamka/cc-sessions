@@ -42,7 +42,7 @@
     }
   }
 
-  window.ccHistory = (rows, language, dark, size, font, mono) => {
+  window.ccHistory = (rows, language, dark, size, font, mono, textSize) => {
     const y = window.scrollY;
     const follow = !nodes.size || y + window.innerHeight >= root.scrollHeight - 2;
     const anchor = !follow && document.elementFromPoint(window.innerWidth / 2, 1)?.closest('section');
@@ -51,6 +51,7 @@
     root.lang = language;
     root.classList.toggle('dark', dark);
     root.style.fontSize = size + 'px';
+    root.style.setProperty('--text-size', textSize + 'px');
     root.style.setProperty('--ui', JSON.stringify(font) + ', system-ui, sans-serif');
     root.style.setProperty('--mono', JSON.stringify(mono) + ', monospace');
 

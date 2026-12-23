@@ -44,11 +44,18 @@ internal class CodexChatSession(
 
     private class Decision(val view: ChatPermission, val reply: (String?) -> Unit)
     private val decisions = ArrayDeque<Decision>()
+    private class Question(val view: ChatQuestion, val reply: (FormReply) -> Unit)
+    private val questions = linkedMapOf<String, Question>()
+
+    // Если агент остановился ради ответа, этот вопрос важнее предыдущих фоновых.
+    private val question get() = questions.values.firstOrNull { !it.view.async } ?: questions.values.firstOrNull()
+    private val awaitingInput get() = decisions.isNotEmpty() || question?.view?.async == false
 
     @Synchronized fun state() = ChatState(
         conversation.items(), phase, conversation.config, decisions.firstOrNull()?.view, error,
         usage?.state, sessionInUse, imagePromptRejected, showCommands,
-        queue.map { it.view }, steeringSupported, sending?.id, paused && queue.isNotEmpty(), turn,
+        queue.map { it.view }, steeringSupported, sending?.id, paused && queue.isNotEmpty(), turn, question?.view,
+        questions.values.mapTo(mutableSetOf()) { it.view.id },
     )
 
     // Только представление истории. Команды продолжают выполняться, запросов к ACP нет.
@@ -63,7 +70,7 @@ internal class CodexChatSession(
     @Synchronized fun refreshUsage() { usage?.refresh() }
     @Synchronized fun title(): String? = conversation.title
     @Synchronized fun heldByAnotherClient() = sessionInUse
-    @Synchronized fun busy() = phase == ChatPhase.RUNNING || phase == ChatPhase.STOPPING || decisions.isNotEmpty()
+    @Synchronized fun busy() = phase == ChatPhase.RUNNING || phase == ChatPhase.STOPPING || awaitingInput
 
     @Synchronized fun start() {
         if (disposed || generation != 0L && phase != ChatPhase.FAILED) return
@@ -89,6 +96,15 @@ internal class CodexChatSession(
                             }
                         },
                         onPermission = { request, reply -> permission(attempt, request, reply) },
+                        onQuestion = { key, request, reply -> ask(attempt, key, request, reply) },
+                        onWithdraw = { key ->
+                            current(attempt) {
+                                questions.remove(key)?.let {
+                                    it.reply(FormReply.Cancel)
+                                    changed()
+                                }
+                            }
+                        },
                         onExit = { reason -> current(attempt) { fail(reason) } },
                         agent = agent,
                         onUsage = { method, params -> current(attempt) { usage?.update(method, params) } },
@@ -113,6 +129,7 @@ internal class CodexChatSession(
             addProperty("protocolVersion", 1)
             add("clientCapabilities", JsonObject().apply {
                 add("session", JsonObject().apply { add("notices", JsonObject()) })
+                add("elicitation", JsonObject().apply { add("form", JsonObject()) })
                 if (agent == ChatAgent.CLAUDE) {
                     // Поддерживаем проверку занятости файла перед загрузкой и перед ходом.
                     val guard = JsonObject().apply {
@@ -237,7 +254,7 @@ internal class CodexChatSession(
         text: String, images: List<ChatImage> = emptyList(), urgent: Boolean = false, expectedTurn: Long? = null,
     ): Boolean {
         if (disposed || client?.closed != false || (phase != ChatPhase.RUNNING && phase != ChatPhase.READY)) return false
-        if (urgent && (!matchesTurn(expectedTurn) || sending != null || decisions.isNotEmpty())) return false
+        if (urgent && (!matchesTurn(expectedTurn) || sending != null || awaitingInput)) return false
         if (!valid(text, images)) return false
         val prompt = Prompt(++serial, text, images.toList())
         if (queue.size >= 32 || prompt.size + queue.sumOf { it.size } > 48L * 1024 * 1024) {
@@ -268,7 +285,7 @@ internal class CodexChatSession(
     private fun matchesTurn(expected: Long?) = expected == null || turn == expected
 
     @Synchronized fun sendQueued(id: Long, expectedTurn: Long? = null) {
-        if (!matchesTurn(expectedTurn) || disposed || client?.closed != false || sending != null || decisions.isNotEmpty()) return
+        if (!matchesTurn(expectedTurn) || disposed || client?.closed != false || sending != null || awaitingInput) return
         val prompt = queue.find { it.id == id } ?: return
         if (phase != ChatPhase.RUNNING && !canSubmit()) return
         if (!valid(prompt.text, prompt.images)) return
@@ -384,6 +401,8 @@ internal class CodexChatSession(
             return
         }
         cancelDecisions()
+        // Вопросы Codex с delivery=async принимают ответ и после завершения хода.
+        cancelQuestions(keepAsync = !cancelled && ex == null && stopReason == "end_turn")
         phase = ChatPhase.READY
         val next = priority
         priority = null
@@ -440,6 +459,53 @@ internal class CodexChatSession(
         }
     }
 
+    @Synchronized private fun ask(
+        attempt: Long, key: String, request: JsonObject, reply: (FormReply) -> Unit,
+    ) {
+        val sid = request.get("sessionId")
+        if (disposed || generation != attempt || sessionId == null ||
+            sid == null || !sid.isJsonPrimitive || !sid.asJsonPrimitive.isString || sid.asString != sessionId ||
+            phase == ChatPhase.CONNECTING || phase == ChatPhase.STOPPING || phase == ChatPhase.FAILED) {
+            return reply(FormReply.Cancel)
+        }
+        if (key in questions) return // Повторный кадр не должен отвечать за пользователя.
+        val form = if (questions.size < 16) ChatQuestion.parse(++serial, request) else null
+        if (form == null) {
+            reply(FormReply.Cancel)
+            error = I18n.msg("chat.question.unsupported")
+            changed()
+            return
+        }
+        if (!form.async && phase != ChatPhase.RUNNING) return reply(FormReply.Cancel)
+        questions[key] = Question(form, reply)
+        changed()
+    }
+
+    @Synchronized fun answerQuestion(id: Long, answers: Map<String, List<String>>?): Boolean {
+        val pending = question ?: return false
+        if (disposed || client?.closed != false || decisions.isNotEmpty() || pending.view.id != id) return false
+        val content = if (answers == null) null else pending.view.content(answers) ?: return false
+        questions.values.remove(pending)
+        pending.reply(if (content == null) FormReply.Decline else FormReply.Accept(content))
+        if (content != null && pending.view.async && agent == ChatAgent.CODEX) {
+            // ACP v1 не возвращает эхо ответа на фоновый вопрос. Второй промпт не отправляем.
+            val text = pending.view.fields.flatMap { field ->
+                answers?.get(field.key).orEmpty().filterNot { it == "None of the above" && field.options.isNotEmpty() }
+                    .map { value -> field.options.find { it.value == value }?.label ?: value }
+            }.joinToString("\n")
+            if (text.isNotBlank()) conversation.questionReply(text)
+        }
+        changed()
+        return true
+    }
+
+    private fun cancelQuestions(keepAsync: Boolean = false) {
+        questions.values.removeIf {
+            if (keepAsync && it.view.async) false
+            else { it.reply(FormReply.Cancel); true }
+        }
+    }
+
     @Synchronized private fun permission(attempt: Long, params: JsonObject, reply: (String?) -> Unit) {
         if (disposed || generation != attempt || phase != ChatPhase.RUNNING || params.str("sessionId") != sessionId) {
             reply(null)
@@ -473,6 +539,7 @@ internal class CodexChatSession(
         val cancelled = turn
         phase = ChatPhase.STOPPING
         cancelDecisions()
+        cancelQuestions()
         changed()
         // Завершённый ход ждёт только ответа на уточнение, у которого свой таймаут.
         if (deferredFinish != null) return
@@ -517,6 +584,7 @@ internal class CodexChatSession(
         usage?.close()
         usage = null
         cancelDecisions()
+        questions.clear()
         client?.close()
         client = null
     }

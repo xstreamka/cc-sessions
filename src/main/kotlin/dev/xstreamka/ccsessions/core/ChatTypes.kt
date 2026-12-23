@@ -2,7 +2,10 @@ package dev.xstreamka.ccsessions.core
 
 /** В историю чата попадают только видимые сообщения и результаты работы инструментов. */
 internal sealed interface ChatItem {
-    data class Message(val user: Boolean, val text: String, val images: List<ChatThumbnail> = emptyList()) : ChatItem
+    data class Message(
+        val user: Boolean, val text: String, val images: List<ChatThumbnail> = emptyList(),
+        val questionReply: Boolean = false,
+    ) : ChatItem
     data class Notice(val severity: ChatSeverity, val title: String, val description: String? = null) : ChatItem
     data class Tool(
         val id: String, val title: String, val status: String, val text: String,
@@ -39,6 +42,8 @@ internal data class ChatState(
     val sendingId: Long? = null,
     val queuePaused: Boolean = false,
     val turnId: Long = 0,
+    val question: ChatQuestion? = null,
+    val pendingQuestionIds: Set<Long> = emptySet(),
 )
 
 /** Для сессий без хуков отслеживаем ход по ACP. Подтверждение всегда видно сразу. */

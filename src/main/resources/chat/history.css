@@ -14,6 +14,7 @@
   --add: #e4f6e8;
   --del: #ffeded;
   --ui: system-ui, sans-serif;
+  --text-size: 1rem;
   --mono: 'JetBrains Mono', monospace;
   overflow-anchor: none;
   background: var(--bg);
@@ -40,7 +41,7 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--fg);
-  font: 1rem/1.58 var(--ui);
+  font: var(--text-size)/1.5 var(--ui);
   overflow-wrap: anywhere;
 }
 main { max-width: 68rem; margin: auto; padding: 1.5rem clamp(12px, 4vw, 40px) 1.6rem; }
@@ -48,7 +49,7 @@ section + section { padding-top: 1.4rem; }
 section:has(.tool) + section:has(.assistant), section:has(.assistant) + section:has(.tool) { padding-top: .8rem; }
 section:has(.tool) + section:has(.tool) { padding-top: .35rem; }
 article { padding: 0 .35rem; }
-header { color: var(--muted); font-size: .92rem; font-weight: 600; margin-bottom: .35rem; }
+header { color: var(--muted); font-size: .92em; font-weight: 600; margin-bottom: .35rem; }
 .assistant header { display: flex; align-items: center; gap: .45rem; color: var(--fg); }
 .user {
   width: fit-content;
@@ -69,7 +70,7 @@ header { color: var(--muted); font-size: .92rem; font-weight: 600; margin-bottom
 .user header, a, .running { color: var(--accent); }
 a { text-underline-offset: .18em; }
 :is(a, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-aside { color: var(--muted); font-size: .9rem; padding: .35rem .7rem; }
+aside { color: var(--muted); font-size: .9em; padding: .35rem .7rem; }
 
 /* Системные сообщения не используют разметку и ссылки из ответа агента. */
 .notice {
@@ -100,9 +101,9 @@ aside { color: var(--muted); font-size: .9rem; padding: .35rem .7rem; }
 .md > :first-child { margin-top: 0; }
 .md > :last-child { margin-bottom: 0; }
 p, ul, ol, blockquote, table, pre { margin: .7rem 0; }
-h2, h3, h4, h5, h6 { font-size: 1.06rem; margin: 1.25rem 0 .55rem; line-height: 1.35; }
-h2 { font-size: 1.35rem; }
-h3 { font-size: 1.18rem; }
+h2, h3, h4, h5, h6 { font-size: 1.06em; margin: 1.25rem 0 .55rem; line-height: 1.35; }
+h2 { font-size: 1.35em; }
+h3 { font-size: 1.18em; }
 ul, ol { padding-left: 1.65rem; }
 li + li { margin-top: .2rem; }
 hr { border: 0; border-top: 1px solid var(--line); }
@@ -110,7 +111,7 @@ blockquote { border-left: 3px solid var(--line); padding-left: 1rem; color: var(
 table { display: block; overflow: auto; border-collapse: collapse; }
 td, th { text-align: left; padding: .35rem .7rem; border: 1px solid var(--line); }
 th { background: var(--soft); }
-pre, code, .path { font: .94rem/1.55 var(--mono); }
+pre, code, .path { font: calc(.94 * var(--text-size))/1.55 var(--mono); }
 :not(pre) > code { padding: .12em .3em; background: var(--soft); border-radius: 4px; }
 pre {
   max-height: min(60vh, 36rem);
@@ -138,7 +139,7 @@ section:first-child:has(.commands) { padding-top: 0; }
   width: 100%; display: flex; align-items: center; gap: .65rem;
   padding: .5rem .85rem; text-align: left;
   border: 1px solid var(--line); border-radius: 8px;
-  font: .93rem/1.5 var(--ui); cursor: pointer;
+  font: calc(.93 * var(--text-size))/1.5 var(--ui); cursor: pointer;
   background: color-mix(in srgb, var(--soft) 55%, var(--bg));
   color: var(--muted);
 }
@@ -204,7 +205,7 @@ details[open] > summary::before { transform: translateY(-.25em) rotate(45deg); }
 .title, .path { min-width: 0; flex: 1; color: var(--fg); }
 .tool:not([open]) .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .files, .status, .plus, .minus { font-size: .88rem; font-variant-numeric: tabular-nums; }
-.tool .title { font: .9rem/1.5 var(--mono); }
+.tool .title { font: calc(.9 * var(--text-size))/1.5 var(--mono); }
 .status { max-width: 40%; padding: .05rem .55rem; border-radius: 1rem; background: color-mix(in srgb, currentColor 10%, transparent); }
 .tool summary { padding: .55rem .85rem; }
 .tool pre.output { background: var(--bg); border-top: 1px solid var(--line); }
