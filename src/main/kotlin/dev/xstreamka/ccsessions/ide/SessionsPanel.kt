@@ -379,6 +379,11 @@ class SessionsPanel(
         private var pressedFinishId: String? = null
 
         init {
+            // На X11 XInputMethod удерживает список через lastXICFocussedComponent даже после потери фокуса.
+            // Текст вводится в отдельном поле поиска.
+            if (com.intellij.openapi.util.SystemInfo.isLinux && toolkit.javaClass.name == "sun.awt.X11.XToolkit") {
+                enableInputMethods(false)
+            }
             model.addListDataListener(object : ListDataListener {
                 override fun intervalAdded(e: ListDataEvent) = updateHover(mousePosition)
                 override fun intervalRemoved(e: ListDataEvent) = updateHover(mousePosition)

@@ -1,4 +1,4 @@
-<idea-plugin>
+<idea-plugin require-restart="true">
     <id>dev.xstreamka.ccsessions</id>
     <name>CC Sessions</name>
     <vendor url="https://github.com/xstreamka">XStreamka</vendor>
@@ -137,7 +137,7 @@
     <extensions defaultExtensionNs="com.intellij">
         <toolWindow id="Claude Sessions"
                     anchor="right"
-                    icon="/icons/ccSessions.svg"
+                    icon="dev.xstreamka.ccsessions.ide.CcIcons.ToolWindow"
                     factoryClass="dev.xstreamka.ccsessions.ide.SessionsToolWindowFactory"/>
 
         <fileEditorProvider implementation="dev.xstreamka.ccsessions.ide.TranscriptEditorProvider"/>

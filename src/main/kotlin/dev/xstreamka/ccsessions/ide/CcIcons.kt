@@ -14,8 +14,15 @@ import java.awt.RenderingHints
 import javax.swing.Icon
 
 object CcIcons {
-    @JvmField val ToolWindow: Icon = IconLoader.getIcon("/icons/ccSessions.svg", CcIcons::class.java)
-    val Claude: Icon = IconLoader.getIcon("/icons/claude.svg", CcIcons::class.java)
+    // IDE хранит даже исходную иконку в кеше отключённых кнопок. Передаём URL без
+    // загрузчика плагина и без его обработчика ресурса. Масштаб и тему выбирает IconLoader.
+    private fun bundledIcon(path: String): Icon {
+        val url = requireNotNull(CcIcons::class.java.getResource(path)).toURI().toURL()
+        return requireNotNull(IconLoader.findIcon(url, false))
+    }
+
+    @JvmField val ToolWindow: Icon = bundledIcon("/icons/ccSessions.svg")
+    val Claude: Icon = bundledIcon("/icons/claude.svg")
     val Codex: Icon = TerminalIcons.Agents.Codex
 
     val WORKING = JBColor(0x2F80ED, 0x4C9AFF)
