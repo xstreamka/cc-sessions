@@ -45,7 +45,6 @@ import dev.xstreamka.ccsessions.core.SessionIndex
 import dev.xstreamka.ccsessions.core.SessionMeta
 import dev.xstreamka.ccsessions.core.SessionSummary
 import java.awt.BorderLayout
-import java.awt.GridLayout
 import java.awt.Point
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
@@ -59,9 +58,7 @@ import java.time.ZoneId
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
-import javax.swing.ButtonGroup
 import javax.swing.JPanel
-import javax.swing.JToggleButton
 import javax.swing.KeyStroke
 import javax.swing.ListSelectionModel
 import javax.swing.SwingUtilities
@@ -69,13 +66,13 @@ import javax.swing.event.DocumentEvent
 import javax.swing.event.ListDataEvent
 import javax.swing.event.ListDataListener
 
-/** Общий фильтр определяет и список, и провайдера новой сессии во всех окнах IDE. */
-internal fun interface ProviderFilterListener {
-    fun providerFilterChanged()
+/** Изменение любого из фильтров списка обновляет панели во всех окнах IDE. */
+internal fun interface SessionFiltersListener {
+    fun filtersChanged()
 
     companion object {
         @JvmField
-        val TOPIC: Topic<ProviderFilterListener> = Topic.create("CC Sessions provider filter", ProviderFilterListener::class.java)
+        val TOPIC: Topic<SessionFiltersListener> = Topic.create("CC Sessions list filters", SessionFiltersListener::class.java)
     }
 }
 
@@ -92,8 +89,9 @@ class SessionsPanel(
         { CcSettings.get().showAllProjects }, { list.hoverIndex }, { list.hoverOnButton }, { list.hoverRow }, { shownTabs },
     )
     private val search = SearchTextField(false)
-    private val providerBar = JPanel(GridLayout(1, 0, JBUI.scale(2), 0))
-    private val providerButtons: Map<String, JToggleButton>
+    private val filters = SessionFilters(service<CcSettings>()) {
+        ApplicationManager.getApplication().messageBus.syncPublisher(SessionFiltersListener.TOPIC).filtersChanged()
+    }
     private var emptyMessage: String? = null
     private val alarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
     @Volatile private var contentSearch: ContentSearch? = null
@@ -125,26 +123,9 @@ class SessionsPanel(
             }
         })
 
-        val group = ButtonGroup()
-        providerBar.border = JBUI.Borders.emptyTop(4)
-        providerButtons = mapOf("all" to null, "claude" to CcIcons.Claude, "codex" to CcIcons.Codex).mapValues { (id, icon) ->
-            ProviderFilterButton(CcBundle.message("panel.provider.$id"), icon).apply {
-                margin = JBUI.insets(2, 4)
-                iconTextGap = JBUI.scale(4)
-                addActionListener {
-                    val settings = CcSettings.get()
-                    if (settings.providerFilter == id) return@addActionListener
-                    settings.providerFilter = id
-                    ApplicationManager.getApplication().messageBus.syncPublisher(ProviderFilterListener.TOPIC).providerFilterChanged()
-                }
-                group.add(this)
-                providerBar.add(this)
-            }
-        }
-
         val top = JPanel(BorderLayout())
         top.add(search, BorderLayout.CENTER)
-        top.add(providerBar, BorderLayout.SOUTH)
+        top.add(filters, BorderLayout.SOUTH)
         top.border = JBUI.Borders.empty(4, 6)
         body.add(top, BorderLayout.NORTH)
         val scroll = ScrollPaneFactory.createScrollPane(list, true)
@@ -224,7 +205,7 @@ class SessionsPanel(
             override fun metaChanged() = rebuild()
         })
         val appConn = ApplicationManager.getApplication().messageBus.connect(this)
-        appConn.subscribe(ProviderFilterListener.TOPIC, ProviderFilterListener { rebuild() })
+        appConn.subscribe(SessionFiltersListener.TOPIC, SessionFiltersListener { rebuild() })
         appConn.subscribe(LiveStatusListener.TOPIC, LiveStatusListener { states: Map<String, LiveState>, _: List<LiveTransition> ->
             live = states
             rebuild()
@@ -327,24 +308,18 @@ class SessionsPanel(
 
     fun rebuild() {
         val st = CcSettings.get()
-        // Скрытый переключатель не ограничивает единственный источник. Сохранённый выбор при этом не теряем.
-        val both = st.claudeEnabled && st.codexEnabled
-        providerBar.isVisible = both
-        val filter = st.providerFilter?.takeIf { both && it in providerButtons } ?: "all"
-        providerButtons.getValue(filter).isSelected = true
-        val showClaude = st.claudeEnabled && filter != "codex"
-        val showCodex = st.codexEnabled && filter != "claude"
-
+        filters.sync()
         val q = query().lowercase()
-        val filtered = filter != "all" || q.isNotEmpty() || st.favoritesOnly
+        val filtered = filters.filtered || q.isNotEmpty() || st.favoritesOnly
         updateEmptyText(CcBundle.message(if (filtered) "panel.empty.sessions" else "panel.empty"))
         val meta = service.meta
         val launcher = TerminalLauncher.get(project)
         val candidates = service.sessions.asSequence()
-            .filter { if (it.isCodex) showCodex else showClaude }
             .filter { chatPreferences.passesSdkFilter(it, st.hideSdkSessions) }
-            .map { s -> SessionRow(s, meta[s.id] ?: SessionMeta(), live[s.id], ownTab = launcher.hasOpenTab(s.id)) }
+            .map { s -> SessionRow(s, meta[s.id] ?: SessionMeta(), live[s.id]) }
+            .filter(filters::accepts)
             .filter { !st.favoritesOnly || it.meta.favorite }
+            .map { if (launcher.hasOpenTab(it.id)) it.copy(ownTab = true) else it }
             .toList()
         val matches = contentMatches(q, candidates)
         val rows = if (q.isEmpty()) candidates else candidates.mapNotNull { r ->

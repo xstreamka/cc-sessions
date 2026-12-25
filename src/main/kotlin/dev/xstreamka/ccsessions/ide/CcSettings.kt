@@ -23,6 +23,7 @@ class CcSettings : SimplePersistentStateComponent<CcSettings.S>(S()) {
         var codexChat by property(false)
         var codexAdapter by string("")
         var providerFilter by string("all")
+        var sessionFilter by string("all")
         /** Как запускать Claude Code: `claude`, полный путь или `npx @anthropic-ai/claude-code`. */
         var claudeCommand by string("claude")
         /** Доп. аргументы для новой сессии. */
