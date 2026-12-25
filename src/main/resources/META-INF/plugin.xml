@@ -46,6 +46,11 @@
     ]]></description>
 
     <change-notes><![CDATA[
+    <p><b>1.7.1 — Plugin update fix</b></p>
+    <ul>
+      <li>Fixed several causes of the “Restart advised” warning when updating CC Sessions with open terminal tabs, cached chat or transcript files, or pending notifications.</li>
+      <li>Fixed an error that could occur when a chat adapter shut down during an update.</li>
+    </ul>
     <p><b>1.7.0 — Chat queue, interactive questions and session filters</b></p>
     <ul>
       <li>Press Enter while Claude Code or Codex is working in an editor chat to queue a message with optional images. You can remove a queued message or send it early. Stopping a turn or encountering an error pauses the queue. Closing the chat tab clears it.</li>
