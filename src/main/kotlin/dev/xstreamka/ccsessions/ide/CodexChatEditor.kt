@@ -19,7 +19,6 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.testFramework.LightVirtualFile
 import com.intellij.util.concurrency.AppExecutorUtil
 import dev.xstreamka.ccsessions.core.ChatAgent
 import dev.xstreamka.ccsessions.core.ChatItem
@@ -117,7 +116,7 @@ internal class CodexChatFile(
     alias: String?,
     private val fork: Boolean,
     val agent: ChatAgent,
-) : LightVirtualFile(tabTitle(agent, alias ?: source?.title)) {
+) {
     private val panels = mutableSetOf<CodexChatPanel>()
     private val scheduled = AtomicBoolean()
     private val pool = AppExecutorUtil.getAppScheduledExecutorService()
@@ -126,7 +125,7 @@ internal class CodexChatFile(
     private var activity: LiveStatus? = null
     private var approval: String? = null
     @Volatile private var withoutHooks = false
-    @Volatile private var caption: String? = null
+    val editorFile = link.create(tabTitle(agent, alias ?: source?.title), this)
 
     private val preferences = service<CodexChatPreferences>()
     val session = CodexChatSession(
@@ -134,10 +133,7 @@ internal class CodexChatFile(
     )
     val sessionId: String? get() = session.sessionId?.let(agent::sessionKey)
 
-    init { isWritable = false }
-
-    override fun getName() = caption ?: super.getName()
-    fun focus() = OpenFileDescriptor(project, this).navigate(true)
+    fun focus() = OpenFileDescriptor(project, editorFile).navigate(true)
 
     /** Все обращения к диску и запуск адаптера выполняются вне EDT. */
     private fun startAdapter(): ChatLaunch {
@@ -177,7 +173,7 @@ internal class CodexChatFile(
         panels.remove(panel)
         // При переносе редактора в другую группу сначала закрывается прежнее представление.
         ApplicationManager.getApplication().invokeLater({
-            if (panels.isEmpty() && !FileEditorManager.getInstance(project).isFileOpen(this)) {
+            if (panels.isEmpty() && !FileEditorManager.getInstance(project).isFileOpen(editorFile)) {
                 project.serviceIfCreated<CodexChats>()?.remove(this)
             }
         }, project.disposed)
@@ -185,8 +181,8 @@ internal class CodexChatFile(
 
     fun close(): Boolean {
         val manager = FileEditorManager.getInstance(project)
-        if (manager.isFileOpen(this)) manager.closeFile(this)
-        if (manager.isFileOpen(this)) return false
+        if (manager.isFileOpen(editorFile)) manager.closeFile(editorFile)
+        if (manager.isFileOpen(editorFile)) return false
         project.serviceIfCreated<CodexChats>()?.remove(this)
         return true
     }
@@ -266,13 +262,16 @@ internal class CodexChatFile(
         val id = sessionId ?: return
         val service = SessionsService.get(project)
         val next = tabTitle(agent, service.meta[id]?.alias ?: service.find(id)?.title ?: session.title() ?: source?.title)
-        if (next != name) {
-            caption = next
-            FileEditorManager.getInstance(project).updateFilePresentation(this)
+        if (next != editorFile.name) {
+            editorFile.updateTabName(next)
+            FileEditorManager.getInstance(project).updateFilePresentation(editorFile)
         }
     }
 
     companion object {
+        private val link = EditorFileLink<CodexChatFile>("cc.sessions.chat")
+        fun from(file: VirtualFile) = link.find(file)?.takeIf { it.editorFile === file }
+
         private fun tabTitle(agent: ChatAgent, title: String?) = "${agent.label} · " + SessionSummary.oneLine(
             title?.takeIf { it.isNotBlank() } ?: CcBundle.message("chat.new"), 40,
         ).replace('/', '∕')
@@ -281,17 +280,15 @@ internal class CodexChatFile(
 
 class CodexChatIconProvider : FileIconProvider, DumbAware {
     override fun getIcon(file: VirtualFile, flags: Int, project: Project?) =
-        if (file is CodexChatFile) {
-            if (file.agent == ChatAgent.CLAUDE) CcIcons.Claude else CcIcons.Codex
-        } else null
+        CodexChatFile.from(file)?.let { if (it.agent == ChatAgent.CLAUDE) CcIcons.Claude else CcIcons.Codex }
 }
 
 class CodexChatEditorProvider : FileEditorProvider, DumbAware {
-    override fun accept(project: Project, file: VirtualFile) = file is CodexChatFile && file.project === project
+    override fun accept(project: Project, file: VirtualFile) = CodexChatFile.from(file)?.project === project
     override fun acceptRequiresReadAction() = false
     override fun getEditorTypeId() = "cc-sessions-codex-chat"
     override fun getPolicy() = FileEditorPolicy.HIDE_DEFAULT_EDITOR
-    override fun createEditor(project: Project, file: VirtualFile): FileEditor = CodexChatEditor(file as CodexChatFile)
+    override fun createEditor(project: Project, file: VirtualFile): FileEditor = CodexChatEditor(requireNotNull(CodexChatFile.from(file)))
 }
 
 private class CodexChatEditor(private val file: CodexChatFile) : UserDataHolderBase(), FileEditor {
@@ -321,7 +318,7 @@ private class CodexChatEditor(private val file: CodexChatFile) : UserDataHolderB
     override fun getComponent(): JComponent = panel
     override fun getPreferredFocusedComponent(): JComponent = panel.preferredFocus
     override fun getName() = file.agent.label
-    override fun getFile(): VirtualFile = file
+    override fun getFile(): VirtualFile = file.editorFile
     override fun setState(state: FileEditorState) {}
     override fun isModified() = false
     override fun isValid() = true

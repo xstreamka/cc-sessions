@@ -247,6 +247,24 @@ class AcpClientTest {
     }
 
     @Test
+    fun shutdownDoesNotQueryAlreadyUnloadedSettings() {
+        val pending = client.request("session/prompt", JsonObject(), 0)
+        process.read()
+        val previous = I18n.localeProvider
+        val calls = AtomicInteger()
+        try {
+            I18n.localeProvider = { calls.incrementAndGet(); java.util.Locale.ROOT }
+            client.close()
+            assertTrue(pending.failure() is IOException)
+            assertTrue(client.request("late", JsonObject()).failure() is IOException)
+            assertTrue(process.stopped.await(3, SECONDS))
+            assertEquals(0, calls.get())
+        } finally {
+            I18n.localeProvider = previous
+        }
+    }
+
+    @Test
     fun closeDoesNotWaitForWritesOrProcessTermination() {
         process.writeGate = CountDownLatch(1)
         process.destroyGate = CountDownLatch(1)

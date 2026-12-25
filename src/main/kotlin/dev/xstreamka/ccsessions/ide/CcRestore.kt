@@ -110,7 +110,7 @@ object CcRestore {
             sessionIds, transcriptIds,
             sessionOpen = launcher::hasOpenTab,
             transcriptOpen = { id ->
-                FileEditorManager.getInstance(project).openFiles.any { it is TranscriptVirtualFile && it.sessionId == id }
+                FileEditorManager.getInstance(project).openFiles.any { TranscriptVirtualFile.from(it)?.sessionId == id }
             },
         )
     }

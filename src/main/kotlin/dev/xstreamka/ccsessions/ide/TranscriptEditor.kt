@@ -27,7 +27,6 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.testFramework.LightVirtualFile
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
@@ -76,26 +75,21 @@ internal fun parseTranscriptForView(
     return CodexParser.parse(sessionId, lines).copy(summary = source)
 }
 
-/** Виртуальный файл-«вкладка» транскрипта; один экземпляр на сессию, чтобы не открывать дубликаты. */
-class TranscriptVirtualFile(val sessionId: String, title: String) :
-    LightVirtualFile(tabName(sessionId, title)) {
-    @Volatile private var updatedName: String? = null
-
-    init {
-        isWritable = false
-    }
-
-    // Вкладка доступна только для чтения. Меняем подпись, не переименовывая файл через VFS.
-    override fun getName(): String = updatedName ?: super.getName()
+/** Модель транскрипта. В истории редактора остаётся только платформенный файл. */
+class TranscriptVirtualFile(val sessionId: String, title: String) {
+    val editorFile = link.create(tabName(sessionId, title), this)
 
     fun updateTitle(project: Project, title: String) {
         val next = tabName(sessionId, title)
-        if (next == name) return
-        updatedName = next
-        FileEditorManager.getInstance(project).updateFilePresentation(this)
+        if (next == editorFile.name) return
+        editorFile.updateTabName(next)
+        FileEditorManager.getInstance(project).updateFilePresentation(editorFile)
     }
 
     companion object {
+        private val link = EditorFileLink<TranscriptVirtualFile>("cc.sessions.transcript")
+        fun from(file: VirtualFile) = link.find(file)?.takeIf { it.editorFile === file }
+
         fun tabName(sessionId: String, title: String) = CcBundle.message(
             "transcript.tab.title", SessionSummary(sessionId).providerName, SessionSummary.oneLine(title, 40).replace('/', '∕'),
         )
@@ -103,11 +97,11 @@ class TranscriptVirtualFile(val sessionId: String, title: String) :
 }
 
 class TranscriptEditorProvider : FileEditorProvider, DumbAware {
-    override fun accept(project: Project, file: VirtualFile) = file is TranscriptVirtualFile
+    override fun accept(project: Project, file: VirtualFile) = TranscriptVirtualFile.from(file) != null
     override fun acceptRequiresReadAction() = false
     override fun createEditor(project: Project, file: VirtualFile): FileEditor {
         CcLanguage.install()
-        return TranscriptEditor(project, file as TranscriptVirtualFile)
+        return TranscriptEditor(project, requireNotNull(TranscriptVirtualFile.from(file)))
     }
     override fun getEditorTypeId() = "cc-sessions-transcript"
     override fun getPolicy() = FileEditorPolicy.HIDE_DEFAULT_EDITOR
@@ -124,9 +118,9 @@ class TranscriptEditorProvider : FileEditorProvider, DumbAware {
             val s = indexedSummary(project, sessionId)
             val alias = SessionsService.get(project).meta[sessionId]?.alias
             val title = s?.transcriptTitle(alias) ?: alias ?: CodexIds.native(sessionId).take(8)
-            val file = files.compute(sessionId) { _, old -> if (old != null && old.isValid) old else TranscriptVirtualFile(sessionId, title) }!!
+            val file = files.compute(sessionId) { _, old -> if (old != null && old.editorFile.isValid) old else TranscriptVirtualFile(sessionId, title) }!!
             if (CodexIds.isCodex(sessionId)) file.updateTitle(project, title)
-            OpenFileDescriptor(project, file).navigate(true)
+            OpenFileDescriptor(project, file.editorFile).navigate(true)
         }
 
         /** Для Codex разрешён только файл из индекса. Пути из live-событий и имя файла Claude здесь не подходят. */
@@ -162,7 +156,7 @@ class TranscriptEditorProvider : FileEditorProvider, DumbAware {
 
         /** Закрыть вкладку транскрипта сессии, если она открыта (вызывать на EDT). */
         fun close(project: Project, sessionId: String) {
-            val file = files[sessionId] ?: return
+            val file = files[sessionId]?.editorFile ?: return
             val fem = FileEditorManager.getInstance(project)
             if (fem.isFileOpen(file)) fem.closeFile(file)
         }
@@ -392,7 +386,7 @@ class TranscriptEditor(
     override fun getComponent(): JComponent = root
     override fun getPreferredFocusedComponent(): JComponent? = browser?.component ?: fallback
     override fun getName() = CcBundle.message("transcript.editor.name")
-    override fun getFile(): VirtualFile = file
+    override fun getFile(): VirtualFile = file.editorFile
     override fun setState(state: FileEditorState) {}
     override fun isModified() = false
     override fun isValid() = true

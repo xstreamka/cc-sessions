@@ -191,6 +191,7 @@ object HookInstaller {
                 NotificationType.INFORMATION,
             )
             .addAction(NotificationAction.createSimpleExpiring(CcBundle.message("hooks.suggest.enable")) { install(project) })
+            .also { LiveNotifier.lifetime.track(it) }
             .notify(project)
     }
 }

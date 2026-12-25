@@ -1,5 +1,6 @@
 package dev.xstreamka.ccsessions.ide
 
+import com.intellij.notification.Notification
 import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
@@ -23,6 +24,8 @@ import java.awt.KeyboardFocusManager
 import java.awt.Window
 import java.beans.PropertyChangeListener
 import java.nio.file.Paths
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.CancellationException
 
 class CcStartup : ProjectActivity {
@@ -50,9 +53,36 @@ class CcStartup : ProjectActivity {
     }
 }
 
+/** При выгрузке отзываем действия старого плагина и прекращаем ожидание кликов.
+ * Слабые ключи не продлевают жизнь уведомлений и связанных с ними проектов. */
+internal class NotificationLifetime {
+    private val balloons = Collections.newSetFromMap(WeakHashMap<Notification, Boolean>())
+    private val desktop = Collections.newSetFromMap(WeakHashMap<DesktopNotifier.Handle, Boolean>())
+    @Volatile var closed = false
+        private set
+
+    @Synchronized fun track(notification: Notification) {
+        if (closed) notification.expire() else balloons.add(notification)
+    }
+
+    @Synchronized fun track(handle: DesktopNotifier.Handle) {
+        if (closed) handle.dismiss() else desktop.add(handle)
+    }
+
+    fun close() {
+        val (handles, notifications) = synchronized(this) {
+            closed = true
+            desktop.toList().also { desktop.clear() } to balloons.toList().also { balloons.clear() }
+        }
+        handles.forEach { it.dismiss() }
+        notifications.forEach { it.expire() }
+    }
+}
+
 /** Уведомления «Claude закончил» / «ждёт разрешения» — в проект, к которому относится сессия. */
 object LiveNotifier {
     @Volatile private var subscribed = false
+    internal val lifetime = NotificationLifetime()
 
     /** Показанные, но ещё не закрытые уведомления по проектам — их убираем, когда окно проекта получает фокус. EDT. */
     private val shown = HashMap<Project, MutableList<Shown>>()
@@ -72,6 +102,7 @@ object LiveNotifier {
             focus.addPropertyChangeListener("activeWindow", listener)
             Disposer.register(LiveStatusService.get()) {
                 focus.removePropertyChangeListener("activeWindow", listener)
+                lifetime.close()
                 shown.clear()
             }
         }
@@ -97,6 +128,7 @@ object LiveNotifier {
     }
 
     private fun handle(t: LiveTransition) {
+        if (lifetime.closed) return
         val st = CcSettings.get()
         val sid = t.after.sessionId
         if (!CcSettings.enabled(sid)) return
@@ -136,13 +168,14 @@ object LiveNotifier {
             }
         }
         val inIde = {
-            if (!project.isDisposed) {
+            if (!lifetime.closed && !project.isDisposed) {
                 val content = "<b>" + StringUtil.escapeXmlEntities(name) + "</b>" +
                     (if (shortDetails.isNotEmpty()) "<br>" + StringUtil.escapeXmlEntities(shortDetails) else "")
                 val notification = NotificationGroupManager.getInstance().getNotificationGroup(CcData.NOTIFICATION_GROUP)
                     .createNotification(title, content, type)
                     .addAction(NotificationAction.createSimpleExpiring(CcBundle.message("notify.action.show")) { showSession() })
                     .addAction(NotificationAction.createSimple(CcBundle.message("notify.action.transcript")) { TranscriptEditorProvider.open(project, sid) })
+                lifetime.track(notification)
                 notification.notify(project)
                 track(project, Shown({ !notification.isExpired }, notification::expire))
             }
@@ -153,7 +186,7 @@ object LiveNotifier {
             val desktop = DesktopNotifier.notify(
                 title, name + (if (shortDetails.isNotEmpty()) "\n" + shortDetails else ""),
                 onClick = {
-                    if (!project.isDisposed) {
+                    if (!lifetime.closed && !project.isDisposed) {
                         bringToFront(project)
                         showSession()
                     }
@@ -161,6 +194,7 @@ object LiveNotifier {
                 // Не удалось вывести на рабочий стол, а в IDE не показывали — показываем там, чтобы уведомление не потерялось
                 onFailure = { if (target == CcSettings.NOTIFY_DESKTOP) inIde() },
             )
+            lifetime.track(desktop)
             track(project, Shown({ desktop.alive }, desktop::dismiss))
         }
     }

@@ -33,6 +33,8 @@ internal class AcpClient(
     private val agent: ChatAgent = ChatAgent.CODEX,
     private val onQuestion: (String, JsonObject, (FormReply) -> Unit) -> Unit = { _, _, reply -> reply(FormReply.Cancel) },
     private val onWithdraw: (String) -> Unit = {},
+    // Поток остановки может завершаться уже после выгрузки сервиса настроек IDE.
+    private val closedMessage: String = agent.message("chat.acp.closed"),
 ) : AutoCloseable {
     private val lock = Any()
     @Volatile var closed = false
@@ -95,7 +97,7 @@ internal class AcpClient(
             }
             enqueue(message, future)
             future
-        } ?: CompletableFuture.failedFuture(IOException(agent.message("chat.acp.closed")))
+        } ?: CompletableFuture.failedFuture(IOException(closedMessage))
     }
 
     fun notify(method: String, params: JsonObject) = enqueue(call(method, params))
@@ -141,6 +143,7 @@ internal class AcpClient(
         var line = ByteArrayOutputStream()
         while (!closed) {
             val count = input.read(buffer)
+            if (closed) return
             if (count < 0) {
                 if (!closed && line.size() != 0) receive(line.toString(Charsets.UTF_8))
                 return stop(exitReason())
@@ -304,7 +307,7 @@ internal class AcpClient(
             monitor.execute(::terminate)
             monitor.shutdown()
             val remaining = synchronized(lock) { pending.values.toList().also { pending.clear() } }
-            val failure = IOException(reason ?: agent.message("chat.acp.closed"))
+            val failure = IOException(reason ?: closedMessage)
             remaining.forEach { it.completeExceptionally(failure) }
             if (reason != null) runCatching { onExit(reason) }
         }

@@ -242,18 +242,17 @@ class CcOpenTabsAppListener : AppLifecycleListener {
 /** Открытие/закрытие вкладок транскриптов. */
 class CcOpenTabsEditorListener(private val project: Project) : FileEditorManagerListener {
     override fun fileOpened(source: FileEditorManager, file: VirtualFile) {
-        if (file !is TranscriptVirtualFile) return
-        CcOpenTabs.getIfAlive(project)?.transcriptOpened(file.sessionId)
+        val transcript = TranscriptVirtualFile.from(file) ?: return
+        CcOpenTabs.getIfAlive(project)?.transcriptOpened(transcript.sessionId)
     }
 
     override fun fileClosed(source: FileEditorManager, file: VirtualFile) {
-        if (file !is TranscriptVirtualFile) return
+        val sessionId = TranscriptVirtualFile.from(file)?.sessionId ?: return
         // Закрыли «чтобы переоткрыть» (перенос между окнами) — не удаляем
         if (file.getUserData(FileEditorManagerKeys.CLOSING_TO_REOPEN) == true) return
-        val sessionId = file.sessionId
         // Транскрипт остался открытым в другом окне редактора или его успели открыть снова — запись остаётся
         CcOpenTabs.ifCreated(project)?.transcriptClosed(sessionId) {
-            source.openFiles.any { it is TranscriptVirtualFile && it.sessionId == sessionId }
+            source.openFiles.any { TranscriptVirtualFile.from(it)?.sessionId == sessionId }
         }
     }
 }

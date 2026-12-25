@@ -52,7 +52,6 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -61,7 +60,8 @@ import java.util.concurrent.atomic.AtomicReference
  * По настройке вкладка переносится в область редактора — как штатное действие терминала «Move to Editor».
  */
 @Service(Service.Level.PROJECT)
-class TerminalLauncher(private val project: Project) : Disposable {
+class TerminalLauncher(private val project: Project) : Disposable.Parent {
+    private val terminalCallbacks = Job()
     private val tabs = ConcurrentHashMap<String, TerminalToolWindowTab>()
     /** Вкладки, перенесённые в редактор: сессия → её файл в редакторе. */
     private val editorFiles = ConcurrentHashMap<String, VirtualFile>()
@@ -74,6 +74,11 @@ class TerminalLauncher(private val project: Project) : Disposable {
         project.messageBus.connect(this).subscribe(SessionsListener.TOPIC, object : SessionsListener {
             override fun sessionsChanged(sessions: List<SessionSummary>) = followCodex(sessions)
         })
+    }
+
+    override fun beforeTreeDispose() {
+        // Дочерние слушатели Codex при dispose завершают done. Выгрузка не должна считаться закрытием вкладки.
+        terminalCallbacks.cancel()
     }
 
     override fun dispose() {
@@ -116,7 +121,7 @@ class TerminalLauncher(private val project: Project) : Disposable {
         val fem = FileEditorManager.getInstance(project)
         val selectedFiles = fem.selectedFiles.toSet()
         val terminalVisible = ToolWindowManager.getInstance(project).getToolWindow(TERMINAL_TOOL_WINDOW_ID)?.isVisible == true
-        val result = selectedFiles.filterIsInstance<CodexChatFile>().mapNotNullTo(HashSet()) { it.sessionId }
+        val result = selectedFiles.mapNotNullTo(HashSet()) { CodexChatFile.from(it)?.sessionId }
         for ((id, tab) in tabs) {
             if (!isAlive(tab)) continue
             val file = editorFiles[id]
@@ -302,23 +307,22 @@ class TerminalLauncher(private val project: Project) : Disposable {
             if (file.close()) afterClosed()
             return
         }
-        val called = AtomicBoolean(false)
-        val done = { if (called.compareAndSet(false, true)) afterClosed() }
         ApplicationManager.getApplication().invokeLater({
+            if (!terminalCallbacks.isActive) return@invokeLater
+            val done = TerminalCallback(terminalCallbacks, afterClosed)
             try {
                 val tab = tabs[sessionId]
                 val file = editorFiles[sessionId]
                 if (tab == null || !isAlive(tab)) {
                     tab?.let { tabs.remove(sessionId, it) }
                     file?.let { editorFiles.remove(sessionId, it) }
-                    done()
+                    done.run()
                     return@invokeLater
                 }
-                val scheduler = AppExecutorUtil.getAppScheduledExecutorService()
-                tab.view.coroutineScope.coroutineContext.job.invokeOnCompletion {
-                    scheduler.schedule(done, PROCESS_EXIT_GRACE_MS, TimeUnit.MILLISECONDS)
-                }
-                scheduler.schedule(done, CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                done.afterClose(
+                    tab.view.coroutineScope.coroutineContext.job, AppExecutorUtil.getAppScheduledExecutorService(),
+                    PROCESS_EXIT_GRACE_MS, CLOSE_TIMEOUT_MS,
+                )
                 val fem = FileEditorManager.getInstance(project)
                 if (file != null && fem.isFileOpen(file)) fem.closeFile(file)
                 else TerminalToolWindowTabsManager.getInstance(project).closeTab(tab)
@@ -328,7 +332,7 @@ class TerminalLauncher(private val project: Project) : Disposable {
             } catch (e: Throwable) {
                 if (e is ControlFlowException || e is ProcessCanceledException) throw e
                 thisLogger().warn("cannot close terminal tab", e)
-                done()
+                done.run()
             }
         }, project.disposed)
     }
@@ -338,7 +342,7 @@ class TerminalLauncher(private val project: Project) : Disposable {
         skip: (() -> Boolean)? = null, codex: Boolean = false,
     ) {
         ApplicationManager.getApplication().invokeLater {
-            if (project.isDisposed || skip?.invoke() == true) return@invokeLater
+            if (!terminalCallbacks.isActive || project.isDisposed || skip?.invoke() == true) return@invokeLater
             val settings = CcSettings.get()
             if (!(if (codex) settings.codexEnabled else settings.claudeEnabled)) return@invokeLater
             if (sessionId != null && focus(sessionId)) return@invokeLater
@@ -426,7 +430,7 @@ class TerminalLauncher(private val project: Project) : Disposable {
         }
         done.invokeOnCompletion {
             hook.cancel()
-            ApplicationManager.getApplication().invokeLater { Disposer.dispose(listener) }
+            if (terminalCallbacks.isActive) ApplicationManager.getApplication().invokeLater { Disposer.dispose(listener) }
         }
         return execution
     }
@@ -450,8 +454,8 @@ class TerminalLauncher(private val project: Project) : Disposable {
         tabSessions[tab] = current
         // Для Codex дочерний Job завершается и при выходе команды, и при отмене scope вкладки.
         val lifetime = commandDone ?: tab.view.coroutineScope.coroutineContext.job
-        lifetime.invokeOnCompletion {
-            if (!tabSessions.remove(tab, current)) return@invokeOnCompletion
+        TerminalCallback(terminalCallbacks) {
+            if (!tabSessions.remove(tab, current)) return@TerminalCallback
             // Сессия вкладки на момент закрытия — после /clear или /resume уже не та, с которой её открывали
             val id = current.get()
             tabs.remove(id, tab)
@@ -462,7 +466,7 @@ class TerminalLauncher(private val project: Project) : Disposable {
             if (tabs[id] == null) {
                 CcOpenTabs.ifCreated(project)?.sessionClosed(id) { hasOpenTab(id) }
             }
-        }
+        }.onCompletion(lifetime)
         // Если команда уже вышла, invokeOnCompletion синхронно снял регистрацию.
         if (commandDone != null && tabSessions[tab] !== current) return false
         tabsChanged()

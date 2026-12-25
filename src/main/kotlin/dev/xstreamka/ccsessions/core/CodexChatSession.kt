@@ -82,10 +82,12 @@ internal class CodexChatSession(
         changed()
         pool.execute {
             try {
+                val closedMessage = agent.message("chat.acp.closed")
                 val (process, cwd) = launch()
                 synchronized(this) {
                     val connection = AcpClient(
                         process,
+                        closedMessage = closedMessage,
                         onUpdate = { id, update ->
                             if (id == sessionId) {
                                 val thumbnail = AcpConversation.preview(update)

@@ -105,6 +105,7 @@ object DesktopNotifier {
         }
         AppExecutorUtil.getAppExecutorService().execute {
             try {
+                if (handle.dismissed) return@execute
                 val process = ProcessBuilder(command).redirectErrorStream(true).also { it.environment().putAll(env) }.start()
                 handle.started(process)
                 val quick = process.waitFor(if (SystemInfo.isWindows) FAIL_CHECK_WINDOWS_MS else FAIL_CHECK_MS, TimeUnit.MILLISECONDS)
@@ -123,6 +124,7 @@ object DesktopNotifier {
                     ApplicationManager.getApplication().invokeLater(onClick)
                 }
             } catch (e: Exception) {
+                if (handle.dismissed) return@execute
                 thisLogger().warn("cannot show desktop notification", e)
                 ApplicationManager.getApplication().invokeLater(onFailure)
             }
