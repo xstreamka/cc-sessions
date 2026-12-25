@@ -71,6 +71,8 @@
 
 Установка: *Settings → Plugins → ⚙ → Install Plugin from Disk…* → zip.
 
+После установки, обновления или удаления CC Sessions IDE предложит перезапуск. Изменения вступят в силу после перезапуска.
+
 Задача `buildHook` собирает `hook/` под linux/darwin (amd64, arm64) и windows/amd64 и кладёт бинарники в ресурсы плагина.
 
 ## Публикация в JetBrains Marketplace

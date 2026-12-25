@@ -46,6 +46,11 @@
     ]]></description>
 
     <change-notes><![CDATA[
+    <p><b>1.7.2 — Restart prompt for plugin updates</b></p>
+    <ul>
+      <li>The IDE now prompts you to restart when you install, update or remove CC Sessions. Changes take effect after the restart.</li>
+      <li>Fixed two issues that kept the previous plugin version in memory. One affected the session list on Linux/X11, and the other involved the IDE cache for disabled icons.</li>
+    </ul>
     <p><b>1.7.1 — Plugin update fix</b></p>
     <ul>
       <li>Fixed several causes of the “Restart advised” warning when updating CC Sessions with open terminal tabs, cached chat or transcript files, or pending notifications.</li>
